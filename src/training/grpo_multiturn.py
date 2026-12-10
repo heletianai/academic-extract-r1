@@ -41,8 +41,8 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
     def __init__(
         self,
         *args,
-        penalty_no_search: float = 0.2,
-        penalty_no_answer: float = 0.5,
+        penalty_no_search: float = 0.8,
+        penalty_no_answer: float = 0.3,
         penalty_invalid: float = 0.1,
         detail_path: str | None = None,
         **kwargs,
@@ -105,7 +105,7 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
         rewards, gates = [], []
         for text, gold, st in zip(res.completion_texts, golds, res.stats):
             gold_obj = gold if isinstance(gold, dict) else (json.loads(gold) if gold else {})
-            d = compute_reward(last_answer_content(text), gold_obj)
+            d = compute_reward(st.final_answer if st.answered else "", gold_obj)
             r = d["reward"]
             if st.answered and st.searches == 0:
                 r -= self.penalty_no_search
@@ -159,9 +159,12 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
                 grp = res.completion_texts[g0:g0 + G]
                 dedup.append(len(set(grp)) / G)
             tt_vals = []
-            for text in res.completion_texts:
+            for _, st in zip(res.completion_texts, res.stats):
+                ans = st.final_answer if st.answered else ""
+                if not ans:
+                    continue
                 try:
-                    obj = json.loads(last_answer_content(text))
+                    obj = json.loads(ans)
                     if isinstance(obj, dict) and obj.get("task_type"):
                         tt_vals.append(obj["task_type"])
                 except (json.JSONDecodeError, TypeError):

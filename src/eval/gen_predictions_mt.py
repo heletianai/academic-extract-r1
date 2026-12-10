@@ -60,7 +60,7 @@ def run_predictions(rollout, rows: list[dict], out_path: Path, mode: str,
             result = rollout.run_batch(prompts, paper_ids)
             for row, text, st in zip(batch, result.completion_texts, result.stats):
                 out_f.write(json.dumps({
-                    "id": row["id"], "raw_text": extract_last_answer(text),
+                    "id": row["id"], "raw_text": st.final_answer if st.answered else "",
                     "mode": mode, "model": model_label,
                     "answered": st.answered, "searches": st.searches,
                     "turns": st.turns, "invalid_actions": st.invalid_actions,

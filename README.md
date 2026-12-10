@@ -1,6 +1,12 @@
 # AcademicExtract-R1
 
-**学术论文元数据多轮检索-抽取 Agent 的 GRPO 后训练**：单卡 RTX 4090 上完成 SFT → 单轮 GRPO → 多轮 Agentic GRPO 三阶段 pipeline，Qwen3-4B + LoRA 替换自建 Academic RA 系统中的 API 抽取组件。字段级 F1 **0.671 → 0.904**（+34.7%），多轮 agent 形态下 RL 净增益 **+11.4pp**（95% CI 完全分离），全程成本 **< ¥50**（GPU ¥35 ≈ 17 卡时 + 蒸馏 API ¥5.85）。
+> **TL;DR**: End-to-end single-GPU (RTX 4090) post-training and production serving pipeline for structured academic metadata extraction on `Qwen3-4B + LoRA` (SFT -> single-turn GRPO -> multi-turn agentic GRPO).
+> Holdout field-level F1 rises from `0.6713 -> 0.9044` (SFT provides the main extraction gain `0.9010`; multi-turn GRPO recovers `+11.4pp` of protocol adherence `0.7789 -> 0.8932` via behavioral shaping).
+> One three-state Pydantic validator (`src/schema_model.py`) is shared across distillation filtering, RLVR hard gating, holdout evaluation, and an online `FastAPI + SSE` schema repair service (`src/serving/`).
+> Honest scope: abstract-only BM25 retrieval yields near-zero marginal information gain (`benchmarks` `0.825` vs `0.823`), and ceiling is bounded by distilled GT noise (`0.9753` teacher self-consistency).
+> Full framework parity & algorithm accounting vs. TRL `v0.26–v1.20.0` are documented in [docs/trl-native-parity.md](docs/trl-native-parity.md).
+
+**学术论文元数据多轮检索-抽取 Agent 的 GRPO 后训练与在线服务落地**：单卡 RTX 4090 上完成 SFT → 单轮 GRPO → 多轮 Agentic GRPO 三阶段 pipeline，Qwen3-4B + LoRA 替换自建 Academic RA 系统中的 API 抽取组件。字段级 F1 **0.671 → 0.904**（+34.7%），多轮 agent 形态下 RL 净增益 **+11.4pp**（95% CI 完全分离），全程成本 **< ¥50**（GPU ¥35 ≈ 17 卡时 + 蒸馏 API ¥5.85）。
 
 ## 结果先看
 
@@ -44,7 +50,7 @@
 arXiv 官方接口 24.9 万篇 → 时间窗过滤（id 前缀 ≥2507，防 cutoff 污染）→ 分层抽样 9,000 篇
 → DeepSeek-V3 蒸馏（temp0，INVALID 升温重试）
 → schema validator 复用为 rejection filter（拒收 121 条全留痕）
-→ grounding 五类自动核对（教师幻觉标记率 12.5%：占位三元组 / 模态过度外推为两大系统性错误）
+→ grounding 五类自动核对（grounding 可疑标记率 12.5%，异构盲审外推硬错误约 2%：占位三元组 / 模态过度外推为两大系统性错误）
 → 13-gram 去污染（train/holdout 重叠率 0.01%，2% 阈值门控）
 → train 8,648 / holdout 200 / 人工复核壳 50（可疑样本优先入壳）
 ```
@@ -61,7 +67,7 @@ reward 结构：合法 JSON / 重复键 / 键齐全三重硬门控 → 字段级
 
 单轮抽取升级为多轮检索-抽取 loop：信息充分性判断 → BM25 检索 9,000 篇本地库（exclude_id 屏蔽论文自身防泄漏捷径）→ 再抽取 → schema 自检收针。Search-R1 状态机三函数单卡 TRL 化移植：动作协议解析 / 截断防幻觉续写（保护 `</information>` 闭合标签）/ 非法动作纠错不终止 / active_mask 批内轨迹管理 / 最后一轮强制收针。
 
-**TRL 接线的关键坑**：TRL 0.22 的 `completion_mask` 双职耦合（loss 加权 + attention 拼接）——直接把检索段置 0 会同时屏蔽 attention，导致 logprob 口径漂移、importance ratio 有偏。正确做法是**双 mask 分离**：`completion_mask` 保留 attention 语义，新增 `info_mask` 单独管 loss（retrieved token 不入梯度、attention 可见），mask 位置逐 token 单测 + 可视化断言。施工图：[docs/stage-c-trl-wiring.md](docs/stage-c-trl-wiring.md)。
+**TRL 接线的关键坑**：TRL 0.22 的 `completion_mask` 双职耦合（loss 加权 + attention 拼接）——直接把检索段置 0 会同时屏蔽 attention，导致 logprob 口径漂移、importance ratio 有偏。正确做法是**双 mask 分离**：`completion_mask` 保留 attention 语义，新增 `info_mask` 单独管 loss（retrieved token 不入梯度、attention 可见），mask 位置逐 token 单测 + 可视化断言。施工图：[docs/stage-c-trl-wiring.md](docs/stage-c-trl-wiring.md)；与 TRL `v0.26–v1.20.0` 原生多轮的 4 项结构同构及 5 项诚实口径账本见 [docs/trl-native-parity.md](docs/trl-native-parity.md)。
 
 ### 4. 三段论瓶颈定位
 
@@ -91,11 +97,40 @@ reward 结构：合法 JSON / 重复键 / 键齐全三重硬门控 → 字段级
 
 Phase 0 数据线事故（#001–#007，含 arXiv OAI 时间字段不可靠、教师系统性幻觉两类等）见 [runs/issues-log.md](runs/issues-log.md)。
 
+## 在线生产服务层与回归门禁（`src/serving/`）
+
+同一套三态 Pydantic 校验器（`src/schema_model.py`）与重复键/JSON 提取器（`src/reward/reward_v1.py`）直接下沉到在线生产服务层（核心代码约 309 行，无 GPU 依赖即可本地全测，生产态直连 `vLLM` / OpenAI 兼容端点）：
+
+- **Schema Repair Loop（`src/serving/repair_loop.py`）**：支持 `single` / `multiturn`（可选 BM25 `exclude_id` 检索）、每步 `asyncio.wait_for` 超时与 `cancel_event` 实时取消、未闭合 `<answer>` 标签与顶层重复键拦截、精准字段路径错误回传定向修复（至多 `max_repairs` 次）、耗尽后最多 1 次 `fallback_backend` 兜底、仍失败显式返回 `status="DEGRADED"`，并对 `trace` 内潜在凭据（`api_key` / `token` / `secret` / `password` / `Bearer`）自动脱敏。
+- **幂等缓存与原子限流（`src/serving/cache_ratelimit.py`）**：内容哈希键 `r1:extract:v1:{sha256(model_id|mode|title|abstract)}`（仅缓存 `VALID` / `SOFT_VIOLATION`，绝不缓存 `DEGRADED`）；内嵌 Redis Lua 原子令牌桶（`TOKEN_BUCKET_LUA`）与 compare-and-delete 防击穿锁（`RELEASE_LOCK_LUA`）；未配置 `REDIS_URL` 时自动降级至有界 LRU `InMemoryStore`。
+- **FastAPI + SSE 与可观测性（`src/serving/app.py`）**：`asyncio.Semaphore(max_concurrency=8)` 并发保护；提供 `POST /v1/extract`、`POST /v1/extract/stream`（`text/event-stream`，按真实阶段推送 `cache_hit / retrieve / draft / validate / repair / fallback / done` 帧，断连自动取消上游任务并释放信号量）、`GET /health` 与 `GET /metrics`。
+- **上线回归门禁（`src/serving/regression_eval.py`）**：进程内通过 `httpx.ASGITransport` 跑黄金样本 + 故障注入集（畸形 JSON、非法枚举、重复键、未闭合标签、超时降级、SSE 帧校验、`422` / `429` 契约），复用 `src.eval.field_scores.score_fields` 计算 `overall_f1`，强制校验 4 项发版闸门。
+
+```bash
+# 1. 纯 CPU 单元测试与在线回归门禁（零 GPU / 零 Redis 依赖）
+pip install -r requirements-dev.txt
+pytest -q --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py
+python -m src.serving.regression_eval
+
+# 2. 启动在线服务（可选设置 SERVING_BASE_URL / SERVING_MODEL / SERVING_API_KEY / REDIS_URL）
+uvicorn src.serving.app:app --host 127.0.0.1 --port 8080
+
+# 3. 同步抽取与 SSE 流式调用示例
+curl -s http://127.0.0.1:8080/v1/extract \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Sparse Retrieval with GRPO","abstract":"Achieves 42.1 MRR@10 on MS MARCO. Code released."}'
+
+curl -N http://127.0.0.1:8080/v1/extract/stream \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Sparse Retrieval with GRPO","abstract":"Achieves 42.1 MRR@10 on MS MARCO.","mode":"single"}'
+```
+
 ## 复现
 
 ```bash
-pip install -r requirements-dev.txt     # 本地开发与测试
-pytest                                   # 164 项单测（含 mask 逐段断言、状态机三臂、纠错恢复）
+pip install -r requirements-dev.txt     # 本地开发、在线服务与测试（纯 CPU）
+pytest -q                               # 181 项全量单测（含 mask 逐段断言、未闭合标签防救活回归与 serving 单测；无 torch 环境可用 --ignore 跳过两份多轮 torch 单测，跑 167 项）
+python -m src.serving.regression_eval   # 在线服务 4 项上线回归门禁
 
 # 数据管线（无 GPU，需 DEEPSEEK_API_KEY 环境变量）
 python -m src.data.harvest_arxiv        # arXiv 采集
@@ -105,15 +140,15 @@ python -m src.data.decontaminate        # 13-gram 去污染
 python -m src.data.to_sft_format        # SFT 格式 + train/holdout/人工壳切分
 
 # 训练（RTX 4090 24GB，requirements-train.txt）
-python -m src.training.sft_train        # SFT：8648×2ep，43min
-python -m src.training.grpo_train --no-unsloth      # 单轮 GRPO：500 步 ~2.6h
-python -m src.training.grpo_train_mt --no-unsloth   # 多轮 agentic GRPO：250 步 ~6.5h
+python -m src.training.sft_train                                                     # SFT：8648×2ep，43min
+python -m src.training.grpo_train --no-unsloth --sft-lora outputs/sft/<run_id>/lora  # 单轮 GRPO：500 步 ~2.6h
+python -m src.training.grpo_train_mt --sft-lora outputs/sft/<run_id>/lora            # 多轮 agentic GRPO：250 步 ~6.5h（默认 penalty 0.8/0.3/0.1）
 
 # 评测（六方对照）
-python -m src.eval.gen_predictions      # API / few-shot 侧
-python -m src.eval.gen_predictions_mt   # 多轮贪心（3.5s/条）
-python -m src.eval.evaluate             # bootstrap 95% CI
-python docs/figures/make_figures.py     # 四张曲线图一键复现
+python -m src.eval.gen_predictions                                                   # API / few-shot 侧
+python -m src.eval.gen_predictions_mt --lora outputs/grpo_mt/<run_id>/lora           # 多轮贪心（3.5s/条）
+python -m src.eval.evaluate                                                          # bootstrap 95% CI
+python docs/figures/make_figures.py                                                  # 四张曲线图一键复现
 ```
 
 每次 run 的完整配置与结果在 [runs/run-log.md](runs/run-log.md)（每 run 一条，run 结束 5 分钟内记录）；trajectory JSONL 全程落盘，seed 固定（3407），重放实测前 4 步逐位同值。
@@ -126,21 +161,23 @@ src/
   reward/      reward_v1（三重门控+分层 F1+action penalty）、三元组匹配、相似度
   training/    sft_train / grpo_train / grpo_train_mt / multiturn_loop（SR 状态机移植）/ grpo_multiturn（双 mask TRL 子类）
   retrieval/   BM25 索引 + 检索服务（训练态进程内 / 部署态 FastAPI 双形态）
+  serving/     在线生产落地层（Schema Repair Loop / Redis Lua 令牌桶与缓存 / FastAPI+SSE / 回归门禁）
   eval/        评测器（bootstrap CI）+ 三种预测生成（API/本地/多轮）
   schema_model.py   唯一 schema 真相源（validator 三位一体的本体）
 docs/
   incidents.md          训练期事故复盘包（#008–#013）
   stage-c-trl-wiring.md 双 mask TRL 接线施工图
+  trl-native-parity.md  与 TRL v0.26–v1.20.0 原生多轮对照及五项诚实口径账本
   eval-protocol.md      评测协议（冻结）
   figures/              四张图 + 生成脚本
 runs/
   run-log.md            每 run 一条的实验台账
   issues-log.md         全部 13 条事故一手记录
-tests/                  164 项单测
+tests/                  181 项单测（含多轮防救活回归与 serving 全链路离线单测）
 ```
 
 ## 局限与诚实声明
 
-- 天花板在数据：蒸馏 GT 含教师噪声（grounding 标记率 12.5%），教师自重放仅 0.975——学生逼近的是这个含噪上界，不是任务真值。**独立复核子集（50 条，可疑优先采样）已完成**：条目级无实质错误 **94%**（异构 LLM 三层盲审交叉：机器 flag → 2×独立盲审 → 原文终裁，复核模型与教师非同家族），教师硬错误仅两个模式（占位三元组、模态外推），全部被 grounding flag 召回；全量硬错误率外推约 2%（推断值）。完整审计见 [runs/manual-shell-50-audit.md](runs/manual-shell-50-audit.md)。
+- 天花板在数据：蒸馏 GT 含教师噪声（grounding 可疑标记率 12.5%，异构盲审外推硬错误约 2%），教师自重放仅 0.975——学生逼近的是这个含噪上界，不是任务真值。**独立复核子集（50 条，可疑优先采样）已完成**：条目级无实质错误 **94%**（异构 LLM 三层盲审交叉：机器 flag → 2×独立盲审 → 原文终裁，复核模型与教师非同家族），教师硬错误仅两个模式（占位三元组、模态外推），全部被 grounding flag 召回；全量硬错误率外推约 2%（推断值）。完整审计见 [runs/manual-shell-50-audit.md](runs/manual-shell-50-audit.md)。
 - 多轮检索在本任务上信息增量 ≈ 0（benchmarks 持平）：抽取所需信息大多已在输入摘要内，检索的价值在行为协议的可训性验证，不在知识补全——这正是三格分解要回答的问题。
 - 单模型（Qwen3-4B）、单任务（学术元数据）、单卡预算内的结论；跨模型尺寸与跨任务的外推未验证。

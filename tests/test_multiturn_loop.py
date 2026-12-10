@@ -166,4 +166,34 @@ def test_run_batch_max_turns_forced_stop():
     res = rollout.run_batch([[{"role": "user", "content": "x"}]])
     st = res.stats[0]
     assert not st.answered
+    assert st.final_answer == ""
     assert st.searches == 3  # 最后一轮 do_search=False，只算前 3 次
+
+
+def test_unclosed_answer_with_invalid_hint_not_rescued():
+    """回归：未闭合 <answer> 触发 INVALID_HINT 后绝不能跨段误救活。"""
+    for tag in ("<search>", "</search>", "<answer>", "</answer>"):
+        assert tag not in INVALID_HINT
+
+    unclosed = '<answer>{"task_type": "agent"}'
+    rollout = MultiTurnRollout(
+        ScriptedModel([unclosed, "still unclosed"]), ToyTok(), tiny_index(), max_turns=1,
+    )
+    res = rollout.run_batch([[{"role": "user", "content": "x"}]])
+    st = res.stats[0]
+    assert st.answered is False
+    assert st.final_answer == ""
+    assert st.invalid_actions == 1
+    assert "</answer>" not in res.completion_texts[0]
+
+
+def test_final_answer_recorded_on_answer_turn_and_last_turn():
+    """合法 <answer> 在普通轮和最后一轮均准确写入 stats.final_answer。"""
+    rollout = MultiTurnRollout(
+        ScriptedModel(["<search>grpo</search>", '<answer>{"k": 1}</answer>']),
+        ToyTok(), tiny_index(), max_turns=1,
+    )
+    res = rollout.run_batch([[{"role": "user", "content": "x"}]])
+    st = res.stats[0]
+    assert st.answered is True
+    assert st.final_answer == '{"k": 1}'

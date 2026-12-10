@@ -28,9 +28,9 @@ from src.retrieval.bm25_index import BM25Index, format_passages
 ACTION_RE = re.compile(r"<(search|answer)>(.*?)</\1>", re.DOTALL)
 
 INVALID_HINT = (
-    "\nMy previous action is invalid. If I want to search, I should put the query "
-    "between <search> and </search>. If I want to give the final answer, I should "
-    "put the answer between <answer> and </answer>. Let me try again.\n"
+    "\nMy previous action is invalid. If I want to search, I should wrap the query "
+    "in a search tag pair. If I want to give the final answer, I should wrap the "
+    "JSON answer in an answer tag pair. Let me try again.\n"
 )
 
 
@@ -59,6 +59,7 @@ class TrajStats:
     answered: bool = False
     invalid_actions: int = 0
     queries: list = field(default_factory=list)
+    final_answer: str = ""
 
 
 @dataclass
@@ -103,6 +104,7 @@ class MultiTurnRollout:
         if action == "answer":
             stats.valid_actions += 1
             stats.answered = True
+            stats.final_answer = content
             return None, True
         if action == "search":
             stats.valid_actions += 1
@@ -152,11 +154,12 @@ class MultiTurnRollout:
                 ctx[i] += gen_ids
 
                 if _turn == self.max_turns:       # 最后一轮不再执行 search（do_search=False 语义）
-                    action, _ = parse_action(gen_text)
+                    action, content = parse_action(gen_text)
                     stats[i].turns += 1
                     if action == "answer":
                         stats[i].valid_actions += 1
                         stats[i].answered = True
+                        stats[i].final_answer = content
                     active[i] = False
                     continue
 

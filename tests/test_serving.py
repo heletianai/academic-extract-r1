@@ -1,0 +1,384 @@
+"""Comprehensive offline tests for src/serving/ (repair loop, cache/Lua RL, SSE, cancel, gate)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from src.retrieval.bm25_index import BM25Index
+from src.serving.app import create_app
+from src.serving.cache_ratelimit import (
+    RELEASE_LOCK_LUA,
+    TOKEN_BUCKET_LUA,
+    InMemoryStore,
+    RedisStore,
+    make_cache_key,
+)
+from src.serving.regression_eval import run_regression_gate
+from src.serving.repair_loop import (
+    ExtractRequest,
+    MockFaultBackend,
+    OpenAICompatBackend,
+    redact_trace,
+    run_repair_loop,
+)
+
+GOOD_OBJ = {
+    "task_type": "retrieval",
+    "modalities": ["text"],
+    "benchmarks": [{"name": "MS MARCO", "metric": "MRR@10", "value": 42.1}],
+    "open_source": True,
+    "claims_sota": False,
+    "method_keywords": ["sparse retrieval", "GRPO", "reranking"],
+    "one_line_summary": "Applies GRPO to sparse text retrieval.",
+    "limitation_mentioned": None,
+}
+GOOD_JSON = json.dumps(GOOD_OBJ)
+
+
+@pytest.mark.asyncio
+async def test_first_pass_valid_and_cache_hit():
+    backend = MockFaultBackend([GOOD_JSON])
+    api = create_app(backend=backend, model_id="m-test")
+    payload = {"title": "Paper A", "abstract": "Abstract A with benchmark."}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        r1 = await client.post("/v1/extract", json=payload)
+        r2 = await client.post("/v1/extract", json=payload)
+        h = await client.get("/health")
+        m = await client.get("/metrics")
+
+    b1, b2 = r1.json(), r2.json()
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert b1["status"] == "VALID" and b1["cached"] is False and b1["attempts"] == 1
+    assert b2["status"] == "VALID" and b2["cached"] is True
+    assert b2["extraction"] == GOOD_OBJ
+    assert len(backend.calls) == 1
+    assert h.json()["status"] == "ok" and h.json()["mode"] == "memory_fallback"
+    mj = m.json()
+    assert mj["total_requests"] == 2 and mj["cache_hit_rate"] == 0.5 and mj["first_pass_valid_rate"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_degraded_never_cached():
+    store = InMemoryStore()
+    ckey = make_cache_key("m1", "single", "T", "A")
+    await store.set_cache(ckey, {"status": "DEGRADED", "extraction": None})
+    assert await store.get_cache(ckey) is None
+
+    backend = MockFaultBackend(["not-json", GOOD_JSON])
+    api = create_app(backend=backend, store=store)
+    payload = {"title": "Paper Deg", "abstract": "First fails, second recovers.", "max_repairs": 0, "allow_fallback": False}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        r1 = await client.post("/v1/extract", json=payload)
+        r2 = await client.post("/v1/extract", json=payload)
+
+    assert r1.json()["status"] == "DEGRADED" and r1.json()["extraction"] is None
+    assert r2.json()["status"] == "VALID" and r2.json()["cached"] is False
+    assert len(backend.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_targeted_field_path_repair_succeeds():
+    bad_enum = GOOD_JSON.replace('"retrieval"', '"not_a_valid_task"')
+    backend = MockFaultBackend([bad_enum, GOOD_JSON])
+    req = ExtractRequest(title="Repair Test", abstract="Needs enum fix.", max_repairs=2)
+
+    resp = await run_repair_loop(req, backend)
+
+    assert resp.status == "VALID"
+    assert resp.repaired is True
+    assert resp.attempts == 2
+    assert resp.extraction == GOOD_OBJ
+    # Second prompt must feed back exact Pydantic field path error
+    repair_prompt = backend.calls[1][-1]["content"]
+    assert "task_type" in repair_prompt and "literal_error" in repair_prompt
+
+
+@pytest.mark.asyncio
+async def test_duplicate_top_level_keys_and_unclosed_tag_repaired():
+    dup_json = (
+        '{"task_type":"agent","task_type":"retrieval","modalities":["text"],'
+        '"benchmarks":[],"open_source":true,"claims_sota":false,'
+        '"method_keywords":["a","b","c"],"one_line_summary":"s","limitation_mentioned":null}'
+    )
+    be_dup = MockFaultBackend([dup_json, GOOD_JSON])
+    r_dup = await run_repair_loop(ExtractRequest(title="Dup", abstract="A", max_repairs=1), be_dup)
+    assert r_dup.status == "VALID" and r_dup.repaired is True
+    assert "duplicate_top_level_keys" in be_dup.calls[1][-1]["content"]
+
+    be_tag = MockFaultBackend([f"<answer>{GOOD_JSON}", GOOD_JSON])
+    r_tag = await run_repair_loop(ExtractRequest(title="Tag", abstract="B", max_repairs=1), be_tag)
+    assert r_tag.status == "VALID" and r_tag.repaired is True
+    assert "unclosed_answer_tag" in be_tag.calls[1][-1]["content"]
+
+    # Reversed tags and trailing unclosed tag must be caught cleanly (no IndexError, no false rescue)
+    be_rev = MockFaultBackend([f"</answer><answer>{GOOD_JSON}", f"<answer>{GOOD_JSON}</answer><answer>{{unclosed", GOOD_JSON])
+    r_rev = await run_repair_loop(ExtractRequest(title="RevTag", abstract="C", max_repairs=2), be_rev)
+    assert r_rev.status == "VALID" and r_rev.repaired is True and r_rev.attempts == 3
+    assert "unclosed_answer_tag" in be_rev.calls[1][-1]["content"]
+    assert "unclosed_answer_tag" in be_rev.calls[2][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_and_full_degraded():
+    primary = MockFaultBackend(["{broken", "{still broken"])
+    fallback = MockFaultBackend([GOOD_JSON])
+    req = ExtractRequest(title="FB", abstract="Needs fallback.", max_repairs=1, allow_fallback=True)
+    resp = await run_repair_loop(req, primary, fallback_backend=fallback)
+    assert resp.status == "VALID" and resp.fallback_used is True and resp.attempts == 3
+    assert any(e["stage"] == "fallback" for e in resp.trace)
+
+    # Both primary and fallback fail -> explicit DEGRADED
+    p2 = MockFaultBackend([RuntimeError("primary down"), RuntimeError("primary down")])
+    f2 = MockFaultBackend([RuntimeError("fallback down")])
+    resp2 = await run_repair_loop(req, p2, fallback_backend=f2)
+    assert resp2.status == "DEGRADED" and resp2.extraction is None and resp2.fallback_used is True
+    assert len(resp2.errors) >= 1 and "fallback_error" in resp2.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_multiturn_bm25_excludes_self_and_emits_retrieve():
+    idx = BM25Index.build([
+        {"id": "p_self", "title": "Self Paper GRPO", "abstract": "Target paper about GRPO retrieval."},
+        {"id": "p_other", "title": "Related GRPO Retrieval", "abstract": "Neighbor abstract with MS MARCO results."},
+    ])
+    backend = MockFaultBackend([GOOD_JSON])
+    req = ExtractRequest(paper_id="p_self", title="Self Paper GRPO", abstract="GRPO retrieval", mode="multiturn")
+    resp = await run_repair_loop(req, backend, index=idx)
+
+    assert resp.status == "VALID"
+    ret_events = [e for e in resp.trace if e["stage"] == "retrieve"]
+    assert len(ret_events) == 1
+    assert "p_self" not in ret_events[0]["hit_ids"]
+    assert "p_other" in ret_events[0]["hit_ids"]
+    assert "<information>" in backend.calls[0][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_headers_and_event_sequence():
+    backend = MockFaultBackend(["{bad", GOOD_JSON])
+    api = create_app(backend=backend)
+    payload = {"title": "Stream Paper", "abstract": "Tests SSE event progression.", "max_repairs": 1}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        async with client.stream("POST", "/v1/extract/stream", json=payload) as sr1:
+            body1 = (await sr1.aread()).decode("utf-8")
+            hdrs = {k.lower(): v for k, v in sr1.headers.items()}
+        async with client.stream("POST", "/v1/extract/stream", json=payload) as sr2:
+            body2 = (await sr2.aread()).decode("utf-8")
+
+    assert "text/event-stream" in hdrs["content-type"]
+    assert hdrs["cache-control"] == "no-cache"
+    assert hdrs["x-accel-buffering"] == "no"
+
+    evs1 = [ln[7:].strip() for ln in body1.splitlines() if ln.startswith("event: ")]
+    assert evs1 == ["draft", "validate", "repair", "validate", "done"]
+    evs2 = [ln[7:].strip() for ln in body2.splitlines() if ln.startswith("event: ")]
+    assert evs2 == ["cache_hit", "done"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_event_aborts_inflight_generation():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_gen(_msgs):
+        started.set()
+        try:
+            await asyncio.sleep(5.0)
+            return GOOD_JSON
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    cancel = asyncio.Event()
+    backend = MockFaultBackend([slow_gen])
+    req = ExtractRequest(title="Cancel Paper", abstract="Long running step.")
+    task = asyncio.create_task(run_repair_loop(req, backend, step_timeout_s=5.0, cancel_event=cancel))
+
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    cancel.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_disconnect_cancels_and_releases_semaphore():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_then_fast(_msgs):
+        if not started.is_set():
+            started.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        return GOOD_JSON
+
+    api = create_app(backend=MockFaultBackend([slow_then_fast, GOOD_JSON]), max_concurrency=1, step_timeout_s=5.0)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        stream_task = asyncio.create_task(
+            client.post("/v1/extract/stream", json={"title": "Slow SSE", "abstract": "Client drops."})
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        stream_task.cancel()
+        await asyncio.gather(stream_task, return_exceptions=True)
+        await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+        # Semaphore must be released so next request succeeds immediately
+        r_next = await client.post("/v1/extract", json={"title": "Next Paper", "abstract": "Should not block."})
+    assert r_next.status_code == 200 and r_next.json()["status"] == "VALID"
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_429_and_mock_redis_lua_contract():
+    # 1. HTTP 429 + Retry-After via InMemoryStore
+    api = create_app(backend=MockFaultBackend([GOOD_JSON, GOOD_JSON]), rate_capacity=1.0, rate_refill_per_s=0.05)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        r1 = await client.post("/v1/extract", json={"title": "R1", "abstract": "A1"}, headers={"x-client-id": "c1"})
+        r2 = await client.post("/v1/extract", json={"title": "R2", "abstract": "A2"}, headers={"x-client-id": "c1"})
+    assert r1.status_code == 200
+    assert r2.status_code == 429
+    assert int(r2.headers["retry-after"]) >= 1
+
+    # 2. Mock Redis verifying Lua script contract & DEGRADED guard
+    class FakeRedis:
+        def __init__(self):
+            self.kv: dict[str, str] = {}
+            self.eval_calls: list[tuple] = []
+            self.set_calls: list[tuple] = []
+
+        async def get(self, k):
+            return self.kv.get(k)
+
+        async def set(self, k, v, nx=False, ex=None):
+            self.set_calls.append((k, v, nx, ex))
+            if nx and k in self.kv:
+                return False
+            self.kv[k] = v
+            return True
+
+        async def eval(self, script, numkeys, *args):
+            self.eval_calls.append((script, numkeys, args))
+            if script == TOKEN_BUCKET_LUA:
+                return [1, 0] if len(self.eval_calls) == 1 else [0, 1500]
+            if script == RELEASE_LOCK_LUA:
+                k, tok = args[0], args[1]
+                if self.kv.get(k) == tok:
+                    del self.kv[k]
+                    return 1
+                return 0
+            raise AssertionError("unexpected lua script")
+
+        async def ping(self):
+            return True
+
+    fake = FakeRedis()
+    store = RedisStore(fake)
+    assert store.mode == "redis" and await store.ping() is True
+    assert await store.allow_request("u1", 2.0, 1.0) == (True, 0.0)
+    assert await store.allow_request("u1", 2.0, 1.0) == (False, 1.5)
+    assert fake.eval_calls[0][0] == TOKEN_BUCKET_LUA
+    assert await store.acquire_lock("k1", "tok1", 30) is True
+    assert await store.acquire_lock("k1", "tok2", 30) is False
+    await store.release_lock("k1", "tok1")
+    assert any(c[0] == RELEASE_LOCK_LUA for c in fake.eval_calls)
+    await store.set_cache("k_deg", {"status": "DEGRADED"})
+    assert await store.get_cache("k_deg") is None
+    await store.set_cache("k_ok", {"status": "VALID", "x": 1})
+    assert (await store.get_cache("k_ok"))["x"] == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrency_semaphore_and_stampede_coalescing():
+    # 1. Semaphore limits max concurrent backend calls to 2
+    active = 0
+    peak = 0
+
+    async def tracked_gen(_msgs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.05)
+        active -= 1
+        return GOOD_JSON
+
+    api_sem = create_app(backend=MockFaultBackend([tracked_gen] * 6), max_concurrency=2)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api_sem), base_url="http://test") as client:
+        resps = await asyncio.gather(*(
+            client.post("/v1/extract", json={"title": f"Distinct {i}", "abstract": f"Abs {i}"})
+            for i in range(6)
+        ))
+    assert all(r.status_code == 200 and r.json()["status"] == "VALID" for r in resps)
+    assert peak <= 2
+
+    # 2. Anti-stampede: 5 concurrent identical requests only invoke backend once
+    calls = 0
+
+    async def slow_once(_msgs):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.08)
+        return GOOD_JSON
+
+    api_lock = create_app(backend=MockFaultBackend([slow_once] * 5))
+    same = {"title": "Hot Paper", "abstract": "Burst identical requests."}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api_lock), base_url="http://test") as client:
+        burst = await asyncio.gather(*(client.post("/v1/extract", json=same) for _ in range(5)))
+    bodies = [r.json() for r in burst]
+    assert calls == 1
+    assert sum(1 for b in bodies if not b["cached"]) == 1
+    assert sum(1 for b in bodies if b["cached"]) == 4
+
+
+@pytest.mark.asyncio
+async def test_trace_credential_redaction():
+    dirty = {
+        "api_key": "sk-secret12345678",
+        "Authorization": "Bearer topsecret.jwt.token",
+        "nested": [
+            {"password": "pw", "msg": "failed with Bearer abc.def.ghi and sk-live1234567890"},
+            "token=xyz999",
+        ],
+    }
+    clean = redact_trace(dirty)
+    blob = json.dumps(clean)
+    assert "sk-secret12345678" not in blob
+    assert "topsecret.jwt.token" not in blob
+    assert "abc.def.ghi" not in blob
+    assert "sk-live1234567890" not in blob
+    assert "xyz999" not in blob
+    assert clean["api_key"] == "[REDACTED]" and clean["Authorization"] == "[REDACTED]"
+
+    # Also verify runtime error containing Bearer token is redacted in trace
+    be = MockFaultBackend([RuntimeError("401 Authorization: Bearer supersecret_token_999")])
+    resp = await run_repair_loop(ExtractRequest(title="Red", abstract="A", max_repairs=0, allow_fallback=False), be)
+    assert "supersecret_token_999" not in json.dumps(resp.trace)
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_backend_and_regression_gate():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["auth"] = request.headers.get("authorization")
+        seen["path"] = request.url.path
+        return httpx.Response(200, json={"choices": [{"message": {"content": GOOD_JSON}}]})
+
+    client = httpx.AsyncClient(base_url="http://mock-vllm/v1", transport=httpx.MockTransport(handler))
+    be = OpenAICompatBackend("http://mock-vllm/v1", "qwen3-4b-r1", api_key="k-test", client=client)
+    out = await be.generate([{"role": "user", "content": "hi"}], timeout_s=5.0)
+    await be.aclose()
+    assert out == GOOD_JSON and seen["auth"] == "Bearer k-test" and seen["path"] == "/v1/chat/completions"
+
+    report = await run_regression_gate()
+    assert report["passed"] is True
+    assert all(report["gates"].values())
+    assert report["overall_f1"] >= 0.99

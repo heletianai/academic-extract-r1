@@ -88,3 +88,24 @@ def test_run_predictions_e2e(tmp_path):
     assert got["answered"] is True
     assert got["searches"] == 1
     assert got["queries"] == ["grpo"]
+
+
+def test_run_predictions_unclosed_answer_not_rescued(tmp_path):
+    """回归：未闭合 <answer> 触发 INVALID_HINT 后，落盘 raw_text 必须为空串。"""
+    model = ScriptedModel(['<answer>{"task_type": "agent"}', "no closing tag"])
+    rollout = MultiTurnRollout(model, ToyTok(), tiny_index(), max_turns=1, temperature=0.0)
+    rows = [{
+        "id": "p_bad",
+        "messages": [
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "U"},
+        ],
+    }]
+    out = tmp_path / "pred_bad.jsonl"
+    run_predictions(rollout, rows, out, mode="mt_sft", model_label="sft-x", batch_size=4)
+
+    got = json.loads(out.read_text().strip())
+    assert got["id"] == "p_bad"
+    assert got["answered"] is False
+    assert got["raw_text"] == ""
+    assert got["invalid_actions"] == 1

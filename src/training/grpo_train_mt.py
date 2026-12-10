@@ -4,7 +4,7 @@ ASSUMPTIONS（pre-run 校准清单，手册§十）：
   A1 起点=SFT LoRA（单轮抽取已 0.90）→ 多轮协议是新行为，冒烟重点看 search_rate
      与 answered_rate（模型会不会用工具、会不会收针）
   A2 温度 1.2 沿用 Stage B 实测（去重率 0.80 平稳）
-  A3 action penalty 起点 0.2/0.5/0.1（SR++"硬门控为主 penalty 为辅"），数值参数化
+  A3 action penalty 默认 0.8/0.3/0.1（#013 收敛默认值；原 0.2/0.5/0.1 为 search avoidance 塌缩对照），数值参数化
   A4 max_turns=3 + 最后一轮强制收针（SR final rollout 语义）
   A5 检索库=harvest 池 BM25，exclude_id 屏蔽自身（防泄漏捷径）
   A6（#010 血泪）冒烟六标准：四标准 + 第五 adapter md5 必变 + 第六 loss_mask
@@ -57,7 +57,7 @@ def build_mt_rows(path: str, max_prompts: int = 0) -> list[dict]:
     return rows
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sft-lora", required=True)
     ap.add_argument("--base-model", default="/root/autodl-tmp/models/Qwen3-4B-Instruct-2507")
@@ -76,13 +76,17 @@ def main() -> None:
     ap.add_argument("--max-obs-tokens", type=int, default=400)
     ap.add_argument("--max-new-per-turn", type=int, default=320)
     ap.add_argument("--max-completion", type=int, default=1024)
-    ap.add_argument("--penalty-no-search", type=float, default=0.2)   # A3
-    ap.add_argument("--penalty-no-answer", type=float, default=0.5)
+    ap.add_argument("--penalty-no-search", type=float, default=0.8)   # A3: #013 收敛默认值（0.2 为塌缩对照）
+    ap.add_argument("--penalty-no-answer", type=float, default=0.3)   # A3: #013 收敛默认值（0.5 为塌缩对照）
     ap.add_argument("--penalty-invalid", type=float, default=0.1)
     ap.add_argument("--max-steps", type=int, default=-1)
     ap.add_argument("--save-steps", type=int, default=100)  # 余额断训风险大时调小保 checkpoint
     ap.add_argument("--smoke", action="store_true", help="16 prompts + 5 步冒烟")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     if args.smoke:
         args.max_prompts = min(args.max_prompts, 16) or 16

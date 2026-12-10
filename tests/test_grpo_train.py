@@ -3,6 +3,7 @@
 import json
 
 from src.training.grpo_train import RewardLogger, build_grpo_rows
+from src.training.grpo_train_mt import build_arg_parser as build_mt_arg_parser
 
 GOOD = json.dumps({
     "task_type": "retrieval", "modalities": ["text"],
@@ -64,3 +65,12 @@ def test_build_grpo_dataset(tmp_path):
     assert len(rows[0]["prompt"]) == 2                    # 只保留 system+user
     assert rows[0]["prompt"][1]["role"] == "user"
     assert json.loads(rows[0]["gold_extraction"])["task_type"] == "retrieval"
+
+
+def test_grpo_train_mt_default_penalties():
+    """#013 收敛默认参数契约：0.8 / 0.3 / 0.1（防止退回 0.2 / 0.5 塌缩参数）。"""
+    args = build_mt_arg_parser().parse_args(["--sft-lora", "x"])
+    assert args.sft_lora == "x"
+    assert args.penalty_no_search == 0.8
+    assert args.penalty_no_answer == 0.3
+    assert args.penalty_invalid == 0.1
