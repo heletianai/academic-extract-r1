@@ -40,6 +40,14 @@ class BenchmarkTriple(BaseModel):
         # 都转 str → 走既有 "value is str" SOFT 路径（信息保留、α=0.8 打折）
         if isinstance(v, bool):
             return str(v).lower()
+        if isinstance(v, int):
+            try:
+                f = float(v)
+            except OverflowError:
+                return str(v)
+            if not math.isfinite(f):
+                return str(v)
+            return v
         if isinstance(v, float) and not math.isfinite(v):
             return str(v)
         return v

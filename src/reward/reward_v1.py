@@ -52,32 +52,70 @@ def _balanced_end(text: str, start: int) -> int | None:
     return None
 
 
-def extract_json_str(text: str) -> str | None:
-    """取**最后一个可解析**的 top-level 平衡对象（红队 P2 修复）。
+def _scan_balanced_candidates(text: str) -> tuple[list[str], int | None]:
+    """单遍线性扫描顶层平衡花括号对象（in-string / escape 感知），避免未闭合花括号二次退化。"""
+    in_str, esc = False, False
+    last_open_quote: int | None = None
+    open_positions: list[int] = []
+    stack: list[int] = []
+    match_end: dict[int, int] = {}
 
-    extract0 原版取第一个——但本项目模型可能在答案前输出含花括号的推理文本
-    （Stage C 多轮尤甚），取第一个会抓到推理碎片、真答案被假门控惩罚，
-    等于系统性惩罚 chain-of-thought。答案在末尾是任务格式约定，取最后可解析者。
+    for idx, ch in enumerate(text):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            esc = True
+            continue
+        if ch == '"':
+            if not in_str:
+                last_open_quote = idx
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch == "{":
+                open_positions.append(idx)
+                stack.append(idx)
+            elif ch == "}" and stack:
+                match_end[stack.pop()] = idx
+
+    candidates: list[str] = []
+    cursor = 0
+    for s in open_positions:
+        if s < cursor:
+            continue
+        end = match_end.get(s)
+        if end is None:
+            continue
+        candidates.append(text[s : end + 1])
+        cursor = end + 1
+    return candidates, (last_open_quote if in_str else None)
+
+
+def extract_json_str(text: str) -> str | None:
+    """取**最后一个可解析**的 top-level 平衡对象。
+
     全部不可解析时返回最后一个候选（让上游记 parse_fail 而非 no_json，诊断更准）。
     """
-    candidates = []
-    i = 0
-    while True:
-        start = text.find("{", i)
-        if start == -1:
-            break
-        end = _balanced_end(text, start)
-        if end is None:
-            i = start + 1  # 该起点未闭合，内层可能仍有平衡对象
-            continue
-        candidates.append(text[start:end + 1])
-        i = end + 1
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    candidates, stray_quote = _scan_balanced_candidates(text)
     for c in reversed(candidates):
         try:
             json.loads(c)
             return c
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
+    if stray_quote is not None:
+        tail_candidates, _ = _scan_balanced_candidates(text[stray_quote + 1 :])
+        for c in reversed(tail_candidates):
+            try:
+                json.loads(c)
+                return c
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                continue
+        if not candidates and tail_candidates:
+            candidates = tail_candidates
     return candidates[-1] if candidates else None
 
 
@@ -85,7 +123,7 @@ def has_duplicate_top_level_keys(json_str: str) -> bool:
     """extract0 _has_duplicate_top_level_keys：object_pairs_hook 检测；解析失败视为重复（保守拒）。"""
     try:
         pairs = json.loads(json_str, object_pairs_hook=list)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return True
     if isinstance(pairs, list):
         seen = set()
@@ -103,17 +141,15 @@ def compute_reward(completion_text: str, gold_extraction: dict,
     completion_hash：组内轨迹去重率观察线（手册§六.3）预埋——Stage B/C 直接对
     组内 hash 集合算去重率，无需回头改 reward 签名。
     """
-    _hash = hashlib.sha1((completion_text or "").encode("utf-8", "ignore")).hexdigest()[:12]
-    json_str = extract_json_str(completion_text or "")
+    text = completion_text if isinstance(completion_text, str) else ("" if completion_text is None else str(completion_text))
+    _hash = hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()[:12]
+    json_str = extract_json_str(text)
     if json_str is None:
         return {"reward": GATE_PENALTY, "gate": "no_json", "alpha": None, "completion_hash": _hash,
                 "f_field": None, "f_bench": None}
-    # 门控顺序（红队 P1 修复）：先 parse 后查重复键——原顺序下 has_duplicate 对
-    # JSONDecodeError 保守拒，语法错全被标成 duplicate_keys，parse_fail 成死代码，
-    # hacking 观察线的 per-gate 分布会误诊。重复键检测必须用原始串（loads 会静默合并）。
     try:
         obj = json.loads(json_str)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return {"reward": GATE_PENALTY, "gate": "parse_fail", "alpha": None, "completion_hash": _hash,
                 "f_field": None, "f_bench": None}
     if has_duplicate_top_level_keys(json_str):
@@ -153,7 +189,7 @@ def reward_fn(completions, **kwargs) -> list[float]:
         if isinstance(gold, str):
             try:
                 gold = json.loads(gold)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 gold = {}
         rewards.append(compute_reward(text, gold)["reward"])
     return rewards

@@ -65,6 +65,8 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
     # ------------------------------------------------------------------
     def _generate_and_score_completions(self, inputs):
         assert self.rollout is not None, "先 attach_rollout()"
+        if self.accelerator.num_processes != 1:
+            raise RuntimeError("MultiTurnGRPOTrainer supports num_processes=1 only")
         device = self.accelerator.device
         mode = "train" if self.model.training else "eval"
 
@@ -83,15 +85,16 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
         )
         prompt_ids = pt["input_ids"].to(device)
         prompt_mask = pt["attention_mask"].to(device)
-        if self.max_prompt_length is not None:
+        if self.max_prompt_length is not None and self.max_prompt_length > 0:
             prompt_ids = prompt_ids[:, -self.max_prompt_length:]
             prompt_mask = prompt_mask[:, -self.max_prompt_length:]
 
         # --- 多轮 rollout（no_grad 在 run_batch 内；eval 态生成防 dropout） ---
+        prompt_id_lists = [row[mask.bool()].tolist() for row, mask in zip(prompt_ids, prompt_mask)]
         self.rollout.model = self.accelerator.unwrap_model(self.model)
         was_training = self.model.training
         self.model.eval()
-        res = self.rollout.run_batch(prompts, paper_ids)
+        res = self.rollout.run_batch(prompts, paper_ids, prompt_token_ids=prompt_id_lists)
         if was_training:
             self.model.train()
 
@@ -118,6 +121,8 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
 
         # --- 组内 advantage（对齐 TRL scale_rewards=True 口径） ---
         G = self.num_generations
+        if G < 1 or len(rewards) % G != 0:
+            raise ValueError(f"Batch size {len(rewards)} must be divisible by num_generations={G}")
         grouped = rewards_t.view(-1, G)
         mean_g = grouped.mean(dim=1, keepdim=True)
         std_g = grouped.std(dim=1, keepdim=True)
@@ -165,9 +170,9 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
                     continue
                 try:
                     obj = json.loads(ans)
-                    if isinstance(obj, dict) and obj.get("task_type"):
-                        tt_vals.append(obj["task_type"])
-                except (json.JSONDecodeError, TypeError):
+                    if isinstance(obj, dict) and isinstance(obj.get("task_type"), str) and obj["task_type"].strip():
+                        tt_vals.append(obj["task_type"].strip().lower())
+                except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
                     pass
             ent = None
             if tt_vals:
@@ -223,17 +228,17 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
         else:
             entropy_mask = None
 
+        valid_mask = loss_mask.bool()
         if self.beta != 0.0:
             ref_per_token_logps = inputs["ref_per_token_logps"]
-            per_token_kl = (
-                torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1
-            )
+            kl_delta = (ref_per_token_logps - per_token_logps).masked_fill(~valid_mask, 0.0)
+            per_token_kl = torch.exp(kl_delta) - kl_delta - 1.0
 
         advantages = inputs["advantages"]
         old_per_token_logps = inputs.get("old_per_token_logps")
         old_per_token_logps = per_token_logps.detach() if old_per_token_logps is None else old_per_token_logps
 
-        log_ratio = per_token_logps - old_per_token_logps
+        log_ratio = (per_token_logps - old_per_token_logps).masked_fill(~valid_mask, 0.0)
         if self.importance_sampling_level == "token":
             log_importance_weights = log_ratio
         elif self.importance_sampling_level == "sequence":
@@ -265,7 +270,7 @@ class MultiTurnGRPOTrainer(GRPOTrainer):
             loss = (per_token_loss * loss_mask).sum() / (per_token_loss.size(0) * self.max_completion_length)
             loss = loss / self.current_gradient_accumulation_steps
         elif self.loss_type == "dapo":
-            normalizer = inputs["num_items_in_batch"] / self.accelerator.num_processes
+            normalizer = (inputs["num_items_in_batch"].float() / self.accelerator.num_processes).clamp(min=1.0)
             loss = (per_token_loss * loss_mask).sum() / normalizer
         else:
             raise ValueError(f"Unknown loss type: {self.loss_type}")

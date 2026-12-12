@@ -12,6 +12,8 @@ from src.retrieval.bm25_index import BM25Index
 from src.serving.app import create_app
 from src.serving.cache_ratelimit import (
     RELEASE_LOCK_LUA,
+    RENEW_LOCK_LUA,
+    SET_CACHE_IF_OWNER_LUA,
     TOKEN_BUCKET_LUA,
     InMemoryStore,
     RedisStore,
@@ -275,6 +277,15 @@ async def test_rate_limit_429_and_mock_redis_lua_contract():
                     del self.kv[k]
                     return 1
                 return 0
+            if script == RENEW_LOCK_LUA:
+                k, tok = args[0], args[1]
+                return 1 if self.kv.get(k) == tok else 0
+            if script == SET_CACHE_IF_OWNER_LUA:
+                lk, ck, tok, val = args[0], args[1], args[2], args[3]
+                if self.kv.get(lk) == tok:
+                    self.kv[ck] = val
+                    return 1
+                return 0
             raise AssertionError("unexpected lua script")
 
         async def ping(self):
@@ -382,3 +393,150 @@ async def test_openai_compat_backend_and_regression_gate():
     assert report["passed"] is True
     assert all(report["gates"].values())
     assert report["overall_f1"] >= 0.99
+
+
+@pytest.mark.asyncio
+async def test_expired_owner_cannot_commit(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    mod = importlib.import_module("src.serving.cache_ratelimit")
+    now = [0.0]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def old(_):
+        started.set()
+        await finish.wait()
+        return GOOD_JSON
+
+    new = dict(GOOD_OBJ, task_type="agent")
+    backend = MockFaultBackend([old, json.dumps(new)])
+    api = create_app(backend=backend, store=InMemoryStore(), max_concurrency=2)
+    payload = {"title": "T", "abstract": "A"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        a = asyncio.create_task(client.post("/v1/extract", json=payload))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            now[0] = 31.0
+            b = await asyncio.wait_for(client.post("/v1/extract", json=payload), 1)
+            assert b.json()["extraction"] == new
+        finally:
+            finish.set()
+            await asyncio.gather(a, return_exceptions=True)
+
+        result = (await client.post("/v1/extract", json=payload)).json()
+        assert result["cached"]
+        assert result["extraction"] == new
+
+
+@pytest.mark.asyncio
+async def test_stream_send_failure_cleans_up():
+    from starlette.requests import ClientDisconnect, Request
+
+    started = asyncio.Event()
+    stop = asyncio.Event()
+    exited = asyncio.Event()
+
+    async def slow(_):
+        started.set()
+        try:
+            await stop.wait()
+            return GOOD_JSON
+        finally:
+            exited.set()
+
+    store = InMemoryStore()
+    api = create_app(backend=MockFaultBackend(["bad", slow]), store=store, max_concurrency=1)
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}, "headers": []}
+
+    async def receive():
+        await stop.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        if msg.get("body"):
+            await asyncio.wait_for(started.wait(), 1)
+            raise OSError("disconnected")
+
+    endpoint = next(r.endpoint for r in api.routes if r.path == "/v1/extract/stream")
+    response = await endpoint(ExtractRequest(title="T", abstract="A"), Request(scope, receive))
+
+    try:
+        try:
+            await asyncio.wait_for(response(scope, receive, send), 1)
+        except (ClientDisconnect, OSError):
+            pass
+        assert started.is_set()
+        await asyncio.wait_for(exited.wait(), 0.5)
+        assert not store._locks
+    finally:
+        stop.set()
+        iterator = response.body_iterator
+        if hasattr(iterator, "aclose"):
+            await iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_has_safe_terminal():
+    marker = "SYNTHETIC_ONLY"
+
+    class BadStore(InMemoryStore):
+        async def set_cache(self, *args, **kwargs):
+            raise RuntimeError(marker)
+
+    backend = MockFaultBackend([
+        RuntimeError(marker),
+        RuntimeError(marker),
+        RuntimeError(marker),
+        GOOD_JSON,
+    ])
+    api = create_app(backend=backend, store=BadStore())
+    payload = {"title": "T", "abstract": "A", "max_repairs": 1}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        normal = await client.post("/v1/extract", json=payload)
+        stream = await client.post("/v1/extract/stream", json=payload)
+
+    events = [line[7:].strip() for line in stream.text.splitlines() if line.startswith("event: ")]
+    assert normal.json()["status"] == "DEGRADED"
+    assert marker not in normal.text
+    assert marker not in stream.text
+    assert marker not in repr(backend.calls)
+    assert events
+    assert events[-1] in ("done", "error")
+    assert (events.count("done") + events.count("error")) == 1
+
+
+@pytest.mark.asyncio
+async def test_cache_key_no_pipe_collision_and_bare_json_with_literal_answer_tag():
+    assert make_cache_key("m", "single", "A|B", "C") != make_cache_key("m", "single", "A", "B|C")
+    literal_obj = dict(GOOD_OBJ, one_line_summary="Explains <answer> and </answer> formatting.")
+    r1 = await run_repair_loop(
+        ExtractRequest(title="Lit", abstract="Abs", max_repairs=0, allow_fallback=False),
+        MockFaultBackend([json.dumps(literal_obj)]),
+    )
+    assert r1.status == "VALID" and r1.extraction == literal_obj
+
+    r2 = await run_repair_loop(
+        ExtractRequest(title="LitWrap", abstract="Abs", max_repairs=0, allow_fallback=False),
+        MockFaultBackend([f"<answer>{json.dumps(literal_obj)}</answer>"]),
+    )
+    assert r2.status == "VALID" and r2.extraction == literal_obj
+
+    for bad in (f"{GOOD_JSON}</answer>", f"<answer><answer>{GOOD_JSON}</answer>", f"<search>{GOOD_JSON}</search>", f"[{GOOD_JSON}]"):
+        rb = await run_repair_loop(
+            ExtractRequest(title="BadTag", abstract="Abs", max_repairs=0, allow_fallback=False),
+            MockFaultBackend([bad]),
+        )
+        assert rb.status == "DEGRADED"
+
+
+@pytest.mark.asyncio
+async def test_regression_gate_idempotent_twice():
+    r1 = await run_regression_gate()
+    r2 = await run_regression_gate()
+    assert r1["passed"] is True and r2["passed"] is True

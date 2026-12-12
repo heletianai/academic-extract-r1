@@ -20,7 +20,7 @@ import random
 from pathlib import Path
 
 from src.eval.field_scores import score_fields
-from src.reward.reward_v1 import extract_json_str
+from src.reward.reward_v1 import extract_json_str, has_duplicate_top_level_keys
 from src.schema_model import INVALID, validate_extraction
 
 REPORT_FIELDS = (
@@ -30,14 +30,17 @@ REPORT_FIELDS = (
 
 
 def _extract_json(text: str):
-    """复用 reward 同一提取器（最后一个可解析对象），消除双实现漂移。"""
+    """复用 reward 同一提取器（最后一个可解析对象）与顶层重复键门控，消除双实现漂移。"""
     s = extract_json_str(text or "")
     if s is None:
         return None
     try:
-        return json.loads(s)
-    except json.JSONDecodeError:
+        obj = json.loads(s)
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
+    if has_duplicate_top_level_keys(s):
+        return None
+    return obj
 
 
 def _load_gold_extraction(g: dict):

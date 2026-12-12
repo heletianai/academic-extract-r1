@@ -12,6 +12,7 @@ _SECRET_KEY_RE = re.compile(r"(api[_-]?key|token|secret|password|authorization)"
 _SECRET_VAL_RE = re.compile(r"(?i)(Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S+)")
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 _SYS_PROMPT = "Extract paper metadata as strict JSON: task_type, modalities, benchmarks, open_source, claims_sota, method_keywords, one_line_summary, limitation_mentioned."
+MAX_RAW_CHARS = 65536
 
 class ExtractRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -46,15 +47,132 @@ def redact_trace(obj: Any) -> Any:
     if isinstance(obj, list): return [redact_trace(x) for x in obj]
     return _SECRET_VAL_RE.sub("[REDACTED]", obj) if isinstance(obj, str) else obj
 
+def _classify_upstream_error(tag: str, exc: Exception) -> str:
+    if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+        return f"{tag}_error: timeout"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"{tag}_error: upstream_http_{exc.response.status_code}"
+    if isinstance(exc, httpx.HTTPError):
+        return f"{tag}_error: upstream_transport_error"
+    return f"{tag}_error: upstream_failure"
+
+
+def _is_single_balanced_json_object(s: str) -> bool:
+    if not (s.startswith("{") and s.endswith("}")):
+        return False
+    depth, in_str, esc = 0, False, False
+    for idx, ch in enumerate(s):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return idx == len(s) - 1
+    return False
+
+
+def _scan_protocol_tags(s: str) -> tuple[str | None, list[str], bool]:
+    """Scan action tags outside JSON string literals. Returns (error_code, answer_bodies, has_other_tags)."""
+    in_str, esc, brace_depth = False, False, 0
+    ans_start: int | None = None
+    answers: list[str] = []
+    has_other = False
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if brace_depth > 0:
+            if esc:
+                esc = False
+                i += 1
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                i += 1
+                continue
+            if ch == '"':
+                in_str = not in_str
+                i += 1
+                continue
+            if not in_str:
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    brace_depth -= 1
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth = 1
+            i += 1
+            continue
+        if s.startswith("<answer>", i):
+            if ans_start is not None:
+                return "unclosed_answer_tag", [], has_other
+            ans_start = i + len("<answer>")
+            i = ans_start
+            continue
+        if s.startswith("</answer>", i):
+            if ans_start is None:
+                return "unclosed_answer_tag", [], has_other
+            answers.append(s[ans_start:i].strip())
+            ans_start = None
+            i += len("</answer>")
+            continue
+        for tag in ("<search>", "</search>", "<information>", "</information>"):
+            if s.startswith(tag, i):
+                has_other = True
+                i += len(tag)
+                break
+        else:
+            i += 1
+    if ans_start is not None:
+        return "unclosed_answer_tag", [], has_other
+    return None, answers, has_other
+
+
 def _parse_validate(raw: str) -> tuple[str, dict | None, list[str], list[str]]:
-    if "<answer>" in raw:
-        if raw.rfind("<answer>") > raw.rfind("</answer>"): return INVALID, None, ["unclosed_answer_tag"], []
-        raw = _ANSWER_RE.findall(raw)[-1].strip()
-    if (js := extract_json_str(raw or "")) is None: return INVALID, None, ["no_json_object"], []
-    try: obj = json.loads(js)
-    except json.JSONDecodeError as e: return INVALID, None, [f"json_decode_error: {e.msg}"], []
-    if has_duplicate_top_level_keys(js): return INVALID, None, ["duplicate_top_level_keys"], []
-    v = validate_extraction(obj); return v["status"], v["parsed"], v["errors"], v["soft_flags"]
+    if not isinstance(raw, str):
+        return INVALID, None, ["invalid_response_type"], []
+    if len(raw) > MAX_RAW_CHARS:
+        return INVALID, None, ["response_too_large"], []
+    s = raw.strip()
+    if not s:
+        return INVALID, None, ["no_json_object"], []
+    if _is_single_balanced_json_object(s):
+        js = s
+    else:
+        tag_err, answers, has_other = _scan_protocol_tags(s)
+        if tag_err:
+            return INVALID, None, [tag_err], []
+        if answers:
+            body = answers[-1]
+        elif has_other:
+            return INVALID, None, ["no_json_object"], []
+        elif s.startswith("["):
+            return INVALID, None, ["not a JSON object: list"], []
+        else:
+            body = s
+        if (js := extract_json_str(body)) is None:
+            return INVALID, None, ["no_json_object"], []
+    try:
+        obj = json.loads(js)
+    except json.JSONDecodeError as e:
+        return INVALID, None, [f"json_decode_error: {e.msg}"], []
+    except (ValueError, RecursionError):
+        return INVALID, None, ["json_decode_error: value_or_depth_limit"], []
+    if has_duplicate_top_level_keys(js):
+        return INVALID, None, ["duplicate_top_level_keys"], []
+    v = validate_extraction(obj)
+    return v["status"], v["parsed"], v["errors"], v["soft_flags"]
 
 async def _await_step(coro: Awaitable[Any], timeout_s: float, cancel: asyncio.Event | None) -> Any:
     if cancel and cancel.is_set():
@@ -79,7 +197,7 @@ async def run_repair_loop(req: ExtractRequest, backend: ExtractorBackend, *, fal
     async def call_val(be: ExtractorBackend, msgs: list[dict[str, str]], stage: str | None, attempt: int, tag: str):
         ts = time.perf_counter()
         try: raw = await _await_step(be.generate(msgs, timeout_s=step_timeout_s), step_timeout_s, cancel_event); st, p, e, f = _parse_validate(raw)
-        except Exception as exc: raw, st, p, e, f = "", INVALID, None, [f"{tag}_error: {type(exc).__name__}: {exc}"], []
+        except Exception as exc: raw, st, p, e, f = "", INVALID, None, [_classify_upstream_error(tag, exc)], []
         if stage: await emit(stage, attempt=attempt, bytes=len(raw.encode()), elapsed_ms=ms(ts), status=st, error_count=len(e))
         await emit("validate", attempt=attempt, elapsed_ms=ms(ts), status=st, errors=e, soft_flags=f, error_count=len(e))
         return raw, st, p, e, f
@@ -90,7 +208,9 @@ async def run_repair_loop(req: ExtractRequest, backend: ExtractorBackend, *, fal
             hits = await _await_step(asyncio.to_thread(index.search, f"{req.title} {req.abstract}", 3, req.paper_id), step_timeout_s, cancel_event)
             user_text += f"\n\n<information>{format_passages(hits)}</information>"
             await emit("retrieve", elapsed_ms=ms(ts), hit_ids=[h["id"] for h in hits], status="ok", error_count=0)
-        except Exception as exc: await emit("retrieve", elapsed_ms=ms(ts), status="error", error_count=1, error=str(exc))
+        except Exception as exc:
+            err_code = "retrieve_timeout" if isinstance(exc, asyncio.TimeoutError) else "retrieve_failed"
+            await emit("retrieve", elapsed_ms=ms(ts), status="error", error_count=1, error=err_code)
     base = [{"role": "system", "content": _SYS_PROMPT}, {"role": "user", "content": user_text}]
     msgs, attempts, last_errs = list(base), 0, []
     for attempt in range(req.max_repairs + 1):

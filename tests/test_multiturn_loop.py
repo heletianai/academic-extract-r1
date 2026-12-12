@@ -197,3 +197,112 @@ def test_final_answer_recorded_on_answer_turn_and_last_turn():
     st = res.stats[0]
     assert st.answered is True
     assert st.final_answer == '{"k": 1}'
+
+
+def test_budget_does_not_invent_an_action():
+    for turns in (0, 1):
+        for s in ("<answer>{}</answer>", "<search>q</search>"):
+            rollout = MultiTurnRollout(
+                ScriptedModel([s]),
+                ToyTok(),
+                tiny_index(),
+                max_turns=turns,
+                max_total_completion=len(s) - 1,
+            )
+            out = rollout.run_batch([[{"role": "user", "content": "q"}]])
+            st = out.stats[0]
+            assert out.lengths[0].item() <= len(s) - 1
+            assert not st.answered
+            assert st.final_answer == ""
+            assert st.searches == 0
+            assert st.valid_actions == 0
+
+
+def test_dapo_mask_and_global_count():
+    import pytest
+    from collections import defaultdict
+    from types import SimpleNamespace as NS
+
+    pytest.importorskip("trl")
+    from src.training.grpo_multiturn import MultiTurnGRPOTrainer as Tr
+
+    trainer = NS(
+        model=NS(training=True),
+        args=NS(delta=None),
+        accelerator=NS(num_processes=1, gather=lambda x: x.reshape(1)),
+        top_entropy_quantile=1.0,
+        beta=0.05,
+        importance_sampling_level="token",
+        epsilon_low=0.2,
+        epsilon_high=0.2,
+        loss_type="dapo",
+        current_gradient_accumulation_steps=2,
+        _metrics={"train": defaultdict(list)},
+    )
+
+    total_grad = 0.0
+    for n, advantage in ((1, 1.0), (3, 3.0)):
+        lp = torch.tensor([[-1.0] * n + [-101.0, -101.0]], requires_grad=True)
+        trainer._get_per_token_logps_and_entropies = lambda *args, **kwargs: (lp, lp.detach() * 0)
+        p = torch.ones((1, 1), dtype=torch.long)
+        batch = {
+            "prompt_ids": p,
+            "prompt_mask": p,
+            "completion_ids": torch.ones_like(lp, dtype=torch.long),
+            "completion_mask": torch.tensor([[1] * n + [1, 0]]),
+            "info_mask": torch.tensor([[1] * n + [0, 0]]),
+            "advantages": torch.tensor([advantage]),
+            "ref_per_token_logps": torch.full_like(lp, -1.0),
+            "num_items_in_batch": torch.tensor(4),
+        }
+        loss = Tr._compute_loss(trainer, trainer.model, batch)
+        assert torch.isfinite(loss)
+        loss.backward()
+        assert torch.isfinite(lp.grad).all()
+        assert torch.equal(lp.grad[0, n:], torch.zeros(2))
+        total_grad += lp.grad.sum().item()
+
+    assert total_grad == pytest.approx(-2.5)
+
+
+def test_empty_search_rejected_as_invalid_action():
+    rollout = MultiTurnRollout(ScriptedModel([]), ToyTok(), tiny_index())
+    for q in ("<search></search>", "<search>   </search>", "<search>...</search>"):
+        st = TrajStats()
+        obs, done = rollout.env_step(q, st, None)
+        assert not done
+        assert obs == INVALID_HINT
+        assert st.searches == 0
+        assert st.invalid_actions == 1
+
+
+def test_truncate_at_action_earliest_tag_and_preserve_sampled_ids():
+    assert truncate_at_action("<answer>{}</answer>foo<search>q</search>") == "<answer>{}</answer>"
+
+    class MergedTok(ToyTok):
+        def __call__(self, text, add_special_tokens=False, **kw):
+            if text.startswith("<answer>"):
+                return {"input_ids": [9000] + [ord(c) for c in text[8:]]}
+            return super().__call__(text, add_special_tokens=add_special_tokens, **kw)
+
+        def decode(self, ids, **kw):
+            return "".join("<answer>" if i == 9000 else chr(i) for i in ids if i != 0)
+
+    tok = MergedTok()
+    rollout = MultiTurnRollout(ScriptedModel(["<answer>{}</answer>"]), tok, tiny_index())
+    res = rollout.run_batch([[{"role": "user", "content": "q"}]])
+    assert res.lengths[0].item() == len("<answer>{}</answer>")
+    assert res.completion_ids[0, 0].item() == ord("<")
+
+
+def test_obs_closing_tag_preserved_under_tight_budget():
+    rollout = MultiTurnRollout(
+        ScriptedModel(["<search>grpo</search>"]),
+        ToyTok(),
+        tiny_index(),
+        max_turns=1,
+        max_total_completion=33,
+    )
+    res = rollout.run_batch([[{"role": "user", "content": "q"}]])
+    txt = res.completion_texts[0]
+    assert txt.count("<information>") == txt.count("</information>")

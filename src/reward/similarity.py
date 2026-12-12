@@ -72,7 +72,10 @@ def parse_value(v) -> float | None:
     if isinstance(v, bool):  # bool 是 int 子类，先拦
         return None
     if isinstance(v, (int, float)):
-        f = float(v)
+        try:
+            f = float(v)
+        except (OverflowError, ValueError):
+            return None
         return f if math.isfinite(f) else None
     if isinstance(v, str):
         m = _NUM_RE.search(v.replace(",", ""))
@@ -80,7 +83,7 @@ def parse_value(v) -> float | None:
             try:
                 f = float(m.group())
                 return f if math.isfinite(f) else None
-            except ValueError:
+            except (OverflowError, ValueError):
                 return None
     return None
 
@@ -170,7 +173,6 @@ def greedy_bipartite_f1(
 
     used_pred, used_gold = set(), set()
     matched_sum = 0.0
-    hard_count = 0
     matches = []
     for s, i, j in pairs:
         if s < threshold:
@@ -181,9 +183,29 @@ def greedy_bipartite_f1(
         used_gold.add(j)
         matched_sum += max(0.0, min(1.0, s))
         hit = bool(hit_fn(pred_items[i], gold_items[j])) if hit_fn else None
-        if hit:
-            hard_count += 1
         matches.append({"pred_idx": i, "gold_idx": j, "sim": round(s, 4), "hard_hit": hit})
+
+    hard_count = 0
+    if hit_fn:
+        adj: list[list[int]] = [[] for _ in range(m)]
+        for s, i, j in pairs:
+            if s >= threshold and hit_fn(pred_items[i], gold_items[j]):
+                adj[i].append(j)
+        match_gold = [-1] * n
+
+        def _dfs(u: int, vis: list[bool]) -> bool:
+            for v in adj[u]:
+                if vis[v]:
+                    continue
+                vis[v] = True
+                if match_gold[v] == -1 or _dfs(match_gold[v], vis):
+                    match_gold[v] = u
+                    return True
+            return False
+
+        for u in range(m):
+            if adj[u] and _dfs(u, [False] * n):
+                hard_count += 1
 
     def _f1(num: float) -> tuple[float, float, float]:
         # extract0 原式带 eps 防零除；此处空列表已在入口早退，m/n 必 >0，

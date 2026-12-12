@@ -125,6 +125,9 @@ def main() -> None:
     out_dir = Path(args.output) / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if not (0 < args.max_completion < MAX_SEQ_LENGTH):
+        raise ValueError(f"max_completion must be in (0, {MAX_SEQ_LENGTH}), got {args.max_completion}")
+
     config = GRPOConfig(
         output_dir=str(out_dir),
         per_device_train_batch_size=args.batch_size,
@@ -174,6 +177,7 @@ def main() -> None:
         max_new_tokens_per_turn=args.max_new_per_turn,
         max_total_completion=args.max_completion,
         temperature=args.temperature,
+        max_prompt_length=MAX_SEQ_LENGTH - args.max_completion,
     ))
 
     t0 = time.time()

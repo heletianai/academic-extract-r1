@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from src.retrieval.bm25_index import BM25Index, format_passages
+from src.retrieval.bm25_index import BM25Index, _tokenize, format_passages
 
 ACTION_RE = re.compile(r"<(search|answer)>(.*?)</\1>", re.DOTALL)
 
@@ -36,11 +36,11 @@ INVALID_HINT = (
 
 def truncate_at_action(text: str) -> str:
     """生成文本截断到第一个动作闭合标签（防模型幻觉续写检索结果）。"""
-    if "</search>" in text:
-        return text.split("</search>")[0] + "</search>"
-    if "</answer>" in text:
-        return text.split("</answer>")[0] + "</answer>"
-    return text
+    m = ACTION_RE.search(text)
+    if m:
+        return text[: m.end()]
+    cuts = [idx + len(tag) for tag in ("</search>", "</answer>") if (idx := text.find(tag)) != -1]
+    return text[: min(cuts)] if cuts else text
 
 
 def parse_action(text: str) -> tuple[str | None, str]:
@@ -85,6 +85,7 @@ class MultiTurnRollout:
         max_new_tokens_per_turn: int = 320,
         max_total_completion: int = 1024,
         temperature: float = 1.2,
+        max_prompt_length: int | None = None,
     ):
         self.model = model
         self.tok = tokenizer
@@ -95,6 +96,7 @@ class MultiTurnRollout:
         self.max_new_per_turn = max_new_tokens_per_turn
         self.max_total = max_total_completion
         self.temperature = temperature
+        self.max_prompt_length = max_prompt_length
 
     # ---------- 环境步（可独立单测，不碰 GPU） ----------
     def env_step(self, gen_text: str, stats: TrajStats, exclude_id: str | None) -> tuple[str | None, bool]:
@@ -107,6 +109,9 @@ class MultiTurnRollout:
             stats.final_answer = content
             return None, True
         if action == "search":
+            if not _tokenize(content):
+                stats.invalid_actions += 1
+                return INVALID_HINT, False
             stats.valid_actions += 1
             stats.searches += 1
             stats.queries.append(content)
@@ -120,9 +125,36 @@ class MultiTurnRollout:
         stats.invalid_actions += 1
         return INVALID_HINT, False
 
+    def _trim_ids_to_action(self, raw_ids: list[int]) -> list[int]:
+        if not raw_ids:
+            return []
+        full_text = self.tok.decode(raw_ids, skip_special_tokens=True)
+        trunc_text = truncate_at_action(full_text)
+        if trunc_text == full_text:
+            return list(raw_ids)
+        lo, hi = 1, len(raw_ids)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if len(self.tok.decode(raw_ids[:mid], skip_special_tokens=True)) >= len(trunc_text):
+                hi = mid
+            else:
+                lo = mid + 1
+        if self.tok.decode(raw_ids[:lo], skip_special_tokens=True) == trunc_text:
+            return list(raw_ids[:lo])
+        prefix = list(raw_ids[: max(0, lo - 1)])
+        prefix_txt = self.tok.decode(prefix, skip_special_tokens=True)
+        tail = trunc_text[len(prefix_txt) :]
+        tail_ids = list(self.tok(tail, add_special_tokens=False)["input_ids"]) if tail else []
+        return prefix + tail_ids
+
     # ---------- 主循环 ----------
     @torch.no_grad()
-    def run_batch(self, prompts: list[list[dict]], paper_ids: list[str | None] | None = None) -> RolloutResult:
+    def run_batch(
+        self,
+        prompts: list[list[dict]],
+        paper_ids: list[str | None] | None = None,
+        prompt_token_ids: list[list[int]] | None = None,
+    ) -> RolloutResult:
         """prompts: chat 消息列表的列表；paper_ids: 逐条对齐的自身屏蔽 id。"""
         B = len(prompts)
         paper_ids = paper_ids or [None] * B
@@ -134,27 +166,36 @@ class MultiTurnRollout:
         stats = [TrajStats() for _ in range(B)]
         # 滚动上下文 = prompt 模板 ids + 已生成/注入 ids
         ctx: list[list[int]] = []
-        for msgs in prompts:
-            ids = self.tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True)
-            ctx.append(list(ids))
+        if prompt_token_ids is not None:
+            for ids in prompt_token_ids:
+                seq = list(ids)
+                if self.max_prompt_length is not None and self.max_prompt_length > 0:
+                    seq = seq[-self.max_prompt_length:]
+                ctx.append(seq)
+        else:
+            for msgs in prompts:
+                ids = list(self.tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True))
+                if self.max_prompt_length is not None and self.max_prompt_length > 0:
+                    ids = ids[-self.max_prompt_length:]
+                ctx.append(ids)
         active = [True] * B
 
         for _turn in range(self.max_turns + 1):  # +1: 最后一轮只许 answer（对齐 SR final rollout）
             act_idx = [i for i in range(B) if active[i] and len(comp_ids[i]) < self.max_total]
             if not act_idx:
                 break
-            texts = self._generate(ctx, act_idx)
-            for i, gen_text in zip(act_idx, texts):
-                gen_text = truncate_at_action(gen_text)
-                gen_ids = self.tok(gen_text, add_special_tokens=False)["input_ids"]
+            raw_rows = self._generate(ctx, act_idx)
+            for i, raw_ids in zip(act_idx, raw_rows):
+                action_ids = self._trim_ids_to_action(raw_ids)
                 room = self.max_total - len(comp_ids[i])
-                gen_ids = gen_ids[:room]
+                gen_ids = action_ids[:room]
                 comp_ids[i] += gen_ids            # 模型自生成段
                 comp_mask[i] += [1] * len(gen_ids)
                 ctx[i] += gen_ids
+                retained_text = self.tok.decode(gen_ids, skip_special_tokens=True)
 
                 if _turn == self.max_turns:       # 最后一轮不再执行 search（do_search=False 语义）
-                    action, content = parse_action(gen_text)
+                    action, content = parse_action(retained_text)
                     stats[i].turns += 1
                     if action == "answer":
                         stats[i].valid_actions += 1
@@ -163,14 +204,27 @@ class MultiTurnRollout:
                     active[i] = False
                     continue
 
-                obs_text, done = self.env_step(gen_text, stats[i], paper_ids[i])
+                obs_text, done = self.env_step(retained_text, stats[i], paper_ids[i])
                 if done or len(comp_ids[i]) >= self.max_total:
                     active[i] = False
                     continue
                 if obs_text:
-                    obs_ids = self.tok(obs_text, add_special_tokens=False)["input_ids"]
+                    obs_ids = list(self.tok(obs_text, add_special_tokens=False)["input_ids"])
                     room = self.max_total - len(comp_ids[i])
-                    obs_ids = obs_ids[:room]
+                    if len(obs_ids) > room:
+                        if obs_text.startswith("\n\n<information>") and obs_text.endswith("</information>\n\n"):
+                            pre_ids = list(self.tok("\n\n<information>", add_special_tokens=False)["input_ids"])
+                            post_ids = list(self.tok("</information>\n\n", add_special_tokens=False)["input_ids"])
+                            if room > len(pre_ids) + len(post_ids):
+                                inner_room = room - len(pre_ids) - len(post_ids)
+                                inner_ids = obs_ids[len(pre_ids) : len(obs_ids) - len(post_ids)][:inner_room]
+                                obs_ids = pre_ids + inner_ids + post_ids
+                            else:
+                                active[i] = False
+                                continue
+                        else:
+                            active[i] = False
+                            continue
                     comp_ids[i] += obs_ids        # 环境注入段：mask=0（info_mask 本体）
                     comp_mask[i] += [0] * len(obs_ids)
                     ctx[i] += obs_ids
@@ -192,7 +246,7 @@ class MultiTurnRollout:
         return RolloutResult(ids_t.to(device), mask_t.to(device), texts, stats, lengths.to(device))
 
     # ---------- 生成子步（active 子集，左 pad batch） ----------
-    def _generate(self, ctx: list[list[int]], act_idx: list[int]) -> list[str]:
+    def _generate(self, ctx: list[list[int]], act_idx: list[int]) -> list[list[int]]:
         pad = self.tok.pad_token_id
         seqs = [ctx[i] for i in act_idx]
         L = max(len(s) for s in seqs)
@@ -215,4 +269,12 @@ class MultiTurnRollout:
             gen_kwargs["do_sample"] = False
         out = self.model.generate(**gen_kwargs)
         new_tokens = out[:, L:]
-        return self.tok.batch_decode(new_tokens, skip_special_tokens=True)
+        eos_id = getattr(self.tok, "eos_token_id", None)
+        rows: list[list[int]] = []
+        for row in new_tokens.tolist():
+            while row and row[-1] == pad:
+                row.pop()
+            if eos_id is not None and eos_id != pad and eos_id in row:
+                row = row[: row.index(eos_id)]
+            rows.append(row)
+        return rows

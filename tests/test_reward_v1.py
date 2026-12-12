@@ -130,3 +130,28 @@ class TestRedTeamFixes:
         o["benchmarks"][0]["value"] = True
         r = compute_reward(C(o), EX())
         assert r["alpha"] == 0.8  # 不再被 cast 成 1.0 拿满分
+
+    def test_linear_scan_unclosed_braces_and_never_raises_on_huge_numbers(self):
+        import time
+        from src.eval.evaluate import _extract_json
+        from src.reward.triple_match import match_benchmark_triples
+
+        t0 = time.perf_counter()
+        assert extract_json_str("{" * 20000) is None
+        assert (time.perf_counter() - t0) < 1.0
+
+        r_big = compute_reward('{"x":' + "9" * 4500 + "}", EX())
+        assert r_big["gate"] == "parse_fail" and r_big["reward"] == GATE_PENALTY
+
+        o_ovf = EX(benchmarks=[{"name": "MMLU", "metric": "accuracy", "value": 10**309}])
+        r_ovf = compute_reward(json.dumps(o_ovf), EX())
+        assert r_ovf["gate"] is None and r_ovf["alpha"] == 0.8 and r_ovf["reward"] == r_ovf["reward"]
+
+        dup_raw = '{"task_type":"agent",' + json.dumps(EX())[1:]
+        assert _extract_json(dup_raw) is None
+
+        g = {"name": "abcdefg", "metric": "accuracy", "value": 100}
+        p1 = dict(g, name="abcdefx")
+        p2 = dict(g, value=99.4)
+        res = match_benchmark_triples([p1, p2], [g])
+        assert abs(res["hard_f1"] - (2.0 / 3.0)) < 1e-6
