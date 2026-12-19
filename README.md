@@ -175,7 +175,7 @@ docs/
 runs/
   run-log.md            每 run 一条的实验台账
   issues-log.md         全部 13 条事故一手记录
-tests/                  181 项纯 CPU 单测（含 lupa C-Lua 5.1 Lua 实测与 serving 全链路离线单测）+ 2 份 torch 多轮单测文件（19 个测试函数）
+tests/                  182 项纯 CPU 单测（含 lupa C-Lua 5.1 Lua 实测与 serving 全链路离线单测）+ 2 份 torch 多轮单测文件（19 个测试函数）
 ```
 
 ## 局限与诚实声明
@@ -183,3 +183,17 @@ tests/                  181 项纯 CPU 单测（含 lupa C-Lua 5.1 Lua 实测与
 - 天花板在数据：蒸馏 GT 含教师噪声（grounding 可疑标记率 12.5%，异构盲审外推硬错误约 2%），教师自重放仅 0.975——学生逼近的是这个含噪上界，不是任务真值。**独立复核子集（50 条，可疑优先采样）已完成**：条目级无实质错误 **94%**（异构 LLM 三层盲审交叉：机器 flag → 2×独立盲审 → 原文终裁，复核模型与教师非同家族），教师硬错误仅两个模式（占位三元组、模态外推），全部被 grounding flag 召回；全量硬错误率外推约 2%（推断值）。完整审计见 [runs/manual-shell-50-audit.md](runs/manual-shell-50-audit.md)。
 - 多轮检索在本任务上信息增量 ≈ 0（benchmarks 持平）：抽取所需信息大多已在输入摘要内，检索的价值在行为协议的可训性验证，不在知识补全——这正是三格分解要回答的问题。
 - 单模型（Qwen3-4B）、单任务（学术元数据）、单卡预算内的结论；跨模型尺寸与跨任务的外推未验证。
+
+### 评测深度审计与 Sprint 0 冻结（Evaluation Deep Audit & Sprint 0 Freeze）
+
+在生产服务层加固完成后，我们对数据分布、reward/评测器源码与多轮训练实现执行了一次源码级深度审计，实证定位了五类结构性边界（全部经源码与当前环境复现验证）：
+
+| 审计维度 | 源码位置 | 实证发现与量化影响 |
+|---|---|---|
+| 目标分布稀疏 | [runs/run-log.md](runs/run-log.md) | 蒸馏全量数据 `benchmarks` 非空率仅 `26.1%`，即 `73.9%` 的样本目标为 `benchmarks: []`。 |
+| 空集 reward 地板 | [src/reward/similarity.py](src/reward/similarity.py)、[src/reward/reward_v1.py](src/reward/reward_v1.py) | `greedy_bipartite_f1([], [])` 记满分 `1.0`，而 `W_FIELD=1.0`、`W_BENCH=3.0` 使 `benchmarks` 占 `75%`（`3/4`）权重；仅靠预测空列表 `benchmarks: []` 即可在其余字段计分前取得 `0.75 * 0.739 = 0.554` 的退化 reward 地板。 |
+| 数值解析与刻度对齐缺陷 | [src/reward/similarity.py](src/reward/similarity.py) | `_NUM_RE` 优先匹配首个带符号数字，导致 `parse_value("Top-1: 85.3%") == -1.0`；`_aligned_pairs` 在无单位/`%` 校验下直接做 `/ 100.0` 对齐，导致 `value_hit(1.0, 100.0) is True`。 |
+| 指标别名过度折叠 | [src/reward/triple_match.py](src/reward/triple_match.py) | `METRIC_ALIASES` 将 `{"rouge", "rouge1", "rouge2", "rougel", "rougescore"}` 合并为同组，导致不同评测指标被折叠为满分（`metric_similarity("ROUGE-1", "ROUGE-L") == 1.0`）。 |
+| 多轮策略激励与更新口径 | [src/training/grpo_multiturn.py](src/training/grpo_multiturn.py) | `penalty_no_search=0.8` 在摘要级 BM25 信息增量近零（`benchmarks` `0.825` vs `0.823`）的前提下强制收敛到 100% 必检（`mean_searches=1.00`）；同时 `_generate_and_score_completions` 未传递 `old_per_token_logps`，`_compute_loss` 回退为 `per_token_logps.detach()`，实际为 `mu=1` 单步 on-policy REINFORCE + KL，而非带裁剪的多 epoch PPO/GRPO（详见 [docs/trl-native-parity.md](docs/trl-native-parity.md)）。 |
+
+**Sprint 0 冻结决策（`0 CU`）**：追溯修改评测器与 reward 规则会直接破坏已有六方对照基线的同口径可比性，而继续在 `73.9%` 空目标分布上追加算力重训收益极低。因此本仓库以 **Sprint 0 冻结**收口（零新增 GPU 算力投入，保留可复现的 `182` 项纯 CPU 单测与完成 Redis Lua / CI 加固的 `src/serving/` 在线服务层）；上述五项审计发现作为第一性问题输入，直接驱动下一代非退化合取验证器（non-degenerate conjunctive verifier）与前缀单调 RLVR 训练脚手架（`prefix-rlvr-harness`）的设计。
