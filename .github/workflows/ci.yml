@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-gates:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU dev dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+      - name: Run CPU pytest suite (with real Redis 7 + fakeredis lupa Lua)
+        run: pytest -q --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py
+      - name: Check simplicity and import boundaries
+        run: python scripts/check_simplicity.py
+      - name: Run offline holdout regression gate
+        run: python -m src.serving.regression_eval
