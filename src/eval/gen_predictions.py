@@ -83,8 +83,6 @@ async def amain(args) -> None:
         api_key = os.environ.get("DEEPSEEK_API_KEY", "")
         if not api_key:
             sys.exit("api_fewshot 需要 DEEPSEEK_API_KEY 环境变量（不落盘）")
-        if api_key.startswith("sk-14c605b4"):
-            sys.exit("检测到已泄漏旧 key，拒绝运行（platform.deepseek.com 轮换）")
         base_url, model = "https://api.deepseek.com", args.model or "deepseek-chat"
         peak_warning()
     else:

@@ -3,7 +3,7 @@
 管线：papers_pool.jsonl → 并发调用（semaphore 限流+指数退避）→ JSON 解析
      → validator 过滤（INVALID 升温重试一次，仍挂进 rejected.jsonl = rejection filter 留痕）
      → distilled.jsonl（断点续传：已有 id 跳过）
-安全：key 只读环境变量 DEEPSEEK_API_KEY，缺失即退出（sk-14c605b4 旧 key 已泄漏严禁使用）。
+安全：key 只读环境变量 DEEPSEEK_API_KEY，缺失即退出（严禁硬编码凭据，请使用已轮换的新 key）。
 成本：usage 累计+价目估算（价格快照 2026-07，cache hit/miss 细分，以账单为准）；
      北京时间 9-12/14-18 高峰两倍价，启动时警告不拦截（冒烟随时跑，放量锁低谷）。
 
@@ -159,8 +159,6 @@ async def amain(args) -> None:
     api_key = os.environ.get("DEEPSEEK_API_KEY", "")
     if not api_key:
         sys.exit("缺 DEEPSEEK_API_KEY 环境变量。请轮换新 key 后 export DEEPSEEK_API_KEY=...（不落盘）")
-    if api_key.startswith("sk-14c605b4"):
-        sys.exit("检测到已泄漏的旧 key（sk-14c605b4...），拒绝运行。请到 platform.deepseek.com 轮换新 key。")
 
     peak_warning()
 
