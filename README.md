@@ -1,14 +1,25 @@
 # AcademicExtract-R1
 
+Python 3.12，先装 requirements-dev.txt。以下只跑 CPU 测试、静态检查和合成故障回归，跳过两份依赖 torch 的测试，不测真实模型。
+
+```bash
+unset REDIS_URL
+python -m pytest -q tests --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py
+python scripts/check_simplicity.py
+python -m src.serving.regression_eval
+```
+
 > **TL;DR**: End-to-end single-GPU (RTX 4090) post-training and production serving pipeline for structured academic metadata extraction on `Qwen3-4B + LoRA` (SFT -> single-turn GRPO -> multi-turn agentic GRPO).
-> Holdout field-level F1 rises from `0.6713 -> 0.9044` (SFT provides the main extraction gain `0.9010`; multi-turn GRPO recovers `+11.4pp` of protocol adherence `0.7789 -> 0.8932` via behavioral shaping).
+> Historical six-way results on 200 teacher-labeled examples include SFT 0.9010, single-turn GRPO 0.9044 and multi-turn GRPO 0.8932. Current rescoring is unavailable.
 > One three-state Pydantic validator (`src/schema_model.py`) is shared across distillation filtering, RLVR hard gating, holdout evaluation, and an online `FastAPI + SSE` schema repair service (`src/serving/`).
 > Honest scope: abstract-only BM25 retrieval yields near-zero marginal information gain (`benchmarks` `0.825` vs `0.823`), and ceiling is bounded by distilled GT noise (`0.9753` teacher self-consistency).
 > Full framework parity & algorithm accounting vs. TRL `v0.26–v1.20.0` are documented in [docs/trl-native-parity.md](docs/trl-native-parity.md).
 
-**学术论文元数据多轮检索-抽取 Agent 的 GRPO 后训练与在线服务落地**：单卡 RTX 4090 上完成 SFT → 单轮 GRPO → 多轮 Agentic GRPO 三阶段 pipeline，Qwen3-4B + LoRA 替换自建 Academic RA 系统中的 API 抽取组件。字段级 F1 **0.671 → 0.904**（+34.7%），多轮 agent 形态下 RL 净增益 **+11.4pp**（95% CI 完全分离），全程成本 **< ¥50**（GPU ¥35 ≈ 17 卡时 + 蒸馏 API ¥5.85）。
+单卡 Qwen3-4B + LoRA 学术元数据抽取，比较 SFT、单轮 GRPO 和多轮检索。
 
-## 结果先看
+## 六方历史结果（未按当前规则重评）
+
+勘误：同一批 200 条的 mt_sft 记录为 valid 93.5%、answered 0.91，按显示值折算约 187 对 182。旧实现 97a150a 从整段轨迹取答案，纠错提示可能补闭合标签。a3a1500 起只取已作答的 final_answer。各次运行实际 scorer SHA 与受影响条数未核实。
 
 | 对照方 | overall F1 (holdout 200) | 95% CI |
 |---|---|---|
@@ -23,14 +34,11 @@
 
 ![六方对照](docs/figures/fig1-sixway-comparison.png)
 
-**三格分解——agent 化成本的量化**（同一 SFT 权重的三种形态）：
+**历史分差（原口径）**
 
 > 单轮 0.901 → 塞进多轮协议未训练 0.779 → 多轮 GRPO 训练后 0.893
 > **多轮协议成本 −12.2pp**（未训模型动作错误 1.03 次/条、9% 不作答）
-> **RL 净增益 +11.4pp**（CI 完全分离，全项目 RL 阶段唯一显著增量）
-> **agent 形态相对单轮上限仅 −0.8pp**（不显著）
->
-> 每一个百分点都有归处：RL 的作用被定位为**行为塑形**（把 agent 化的协议成本几乎全部吃回），而非信息获取。
+> 多轮两组相差 +11.4pp。缺少原始逐条轨迹，当前口径下的差值和置信区间未知。
 
 ## 全项目最有信息量的一张图
 
@@ -51,8 +59,8 @@ arXiv 官方接口 24.9 万篇 → 时间窗过滤（id 前缀 ≥2507，防 cut
 → DeepSeek-V3 蒸馏（temp0，INVALID 升温重试）
 → schema validator 复用为 rejection filter（拒收 121 条全留痕）
 → grounding 五类自动核对（grounding 可疑标记率 12.5%，异构盲审外推硬错误约 2%：占位三元组 / 模态过度外推为两大系统性错误）
-→ 13-gram 去污染（train/holdout 重叠率 0.01%，2% 阈值门控）
-→ train 8,648 / holdout 200 / 人工复核壳 50（可疑样本优先入壳）
+→ 先切分 train / holdout 200（人工核验壳取自 holdout）
+→ 13-gram 检查原训练集，重叠率 <2% 才剔除命中并训练
 ```
 
 蒸馏全程 ¥5.85（9,482 请求 / 19.01M tokens）。数据 scaling 五点 0.872→0.901 边际递减但未饱和（fig4）。
@@ -109,7 +117,8 @@ Phase 0 数据线事故（#001–#007，含 arXiv OAI 时间字段不可靠、�
 ```bash
 # 1. 纯 CPU 单元测试（含 lupa C-Lua 5.1 实测）、简洁度门禁与回归门禁（零 GPU / 零 Redis 依赖）
 pip install -r requirements-dev.txt
-pytest -q --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py
+unset REDIS_URL
+python -m pytest -q tests --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py
 python scripts/check_simplicity.py
 python -m src.serving.regression_eval
 
@@ -126,40 +135,56 @@ curl -N http://127.0.0.1:8080/v1/extract/stream \
   -d '{"title":"Sparse Retrieval with GRPO","abstract":"Achieves 42.1 MRR@10 on MS MARCO.","mode":"single"}'
 ```
 
-## 复现
+## 新实验（联网采集、付费蒸馏和教师评测、GPU 训练）
+
+在仓库根目录用 Bash 连续运行。先准备 requirements-dev.txt、requirements-train.txt 和指向本地 Qwen3-4B-Instruct-2507 的绝对路径 BASE。采集和蒸馏会续写，使用空数据目录。
 
 ```bash
-pip install -r requirements-dev.txt     # 本地开发、在线服务与测试（纯 CPU）
-pytest -q --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py  # 182 项纯 CPU 单测（含 lupa C-Lua 5.1 Redis Lua 实测）；另含 2 份依赖 torch 的多轮单测文件（共 19 个测试函数，需 GPU/torch 环境运行）
-python scripts/check_simplicity.py      # AST 简洁度与依赖解耦门禁
-python -m src.serving.regression_eval   # 在线服务 24 样本离线故障注入与 HTTP/SSE 契约回归门禁（offline_synthetic_fault_contract）
-
+set -euo pipefail
+[[ ${BASE:?} = /* && -d "$BASE" ]]
+[[ ! -e data/raw && ! -e data/processed ]]
 # 数据管线（无 GPU，需 DEEPSEEK_API_KEY 环境变量）
 python -m src.data.harvest_arxiv        # arXiv 采集
-python -m src.data.filter_papers        # 时间窗 + 分层抽样
-python -m src.data.distill              # 教师蒸馏（rejection filter + grounding 在线核对）
-python -m src.data.decontaminate        # 13-gram 去污染
-python -m src.data.to_sft_format        # SFT 格式 + train/holdout/人工壳切分
+python -m src.data.filter_papers --sample 9000
+D=data/processed
+[[ $(wc -l < "$D/papers_pool.jsonl") -eq 9000 ]]
+python -m src.data.distill
+python -m src.data.to_sft_format --holdout 200
+python -m src.data.decontaminate --apply
+R=$(mktemp -d "$PWD/data/run.XXXXXXXX")
+G="$D/holdout.jsonl"
+python -m scripts.build_retrieval_index --source "$D/papers_pool.jsonl" --out "$R/index"
 
-# 训练（RTX 4090 24GB，requirements-train.txt）
-python -m src.training.sft_train                                                     # SFT：8648×2ep，43min
-python -m src.training.grpo_train --no-unsloth --sft-lora outputs/sft/<run_id>/lora  # 单轮 GRPO：500 步 ~2.6h
-python -m src.training.grpo_train_mt --sft-lora outputs/sft/<run_id>/lora            # 多轮 agentic GRPO：250 步 ~6.5h（默认 penalty 0.8/0.3/0.1）
+adapter() { [[ $# == 1 && -d "$1" ]] && printf '%s\n' "$1"; }
+python -m src.training.sft_train --model "$BASE" --output "$R/sft"
+S=$(adapter "$R"/sft/sft-*/lora)
+common=(--base-model "$BASE" --sft-lora "$S" --temperature 1.2)
+python -m src.training.grpo_train --no-unsloth "${common[@]}" --max-steps 500 --output "$R/st"
+python -m src.training.grpo_train_mt "${common[@]}" --index-dir "$R/index" --batch-size 4 --grad-accum 8 --save-steps 50 --max-steps 250 --output "$R/mt"
+A=$(adapter "$R"/st/grpo-*/lora)
+M=$(adapter "$R"/mt/grpomt-*/lora)
 
-# 评测（六方对照）
-python -m src.eval.gen_predictions                                                   # API / few-shot 侧
-python -m src.eval.gen_predictions_mt --lora outputs/grpo_mt/<run_id>/lora           # 多轮贪心（3.5s/条）
-python -m src.eval.evaluate                                                          # bootstrap 95% CI
-python docs/figures/make_figures.py                                                  # 四张曲线图一键复现
+score() {
+  local tag=$1 module=$2
+  shift 2
+  python -m "src.eval.$module" "$@" --gold "$G" --out "$R/$tag.jsonl"
+  python -m src.eval.evaluate --pred "$R/$tag.jsonl" --gold "$G" --out "$R/$tag.json"
+}
+score base gen_predictions_local --mode base_fewshot --model "$BASE"
+score sft gen_predictions_local --mode student_zeroshot --model "$S"
+score grpo gen_predictions_local --mode student_zeroshot --model "$A"
+score mt_sft gen_predictions_mt --mode mt_sft --base-model "$BASE" --index-dir "$R/index" --lora "$S"
+score mt_grpo gen_predictions_mt --mode mt_grpo --base-model "$BASE" --index-dir "$R/index" --lora "$M"
+score teacher gen_predictions --mode api_fewshot
 ```
 
-每次 run 的完整配置与结果在 [runs/run-log.md](runs/run-log.md)（每 run 一条，run 结束 5 分钟内记录）；trajectory JSONL 全程落盘，seed 固定（3407），重放实测前 4 步逐位同值。
+历史配置见 [run-log](runs/run-log.md)。复绘另需 matplotlib 和未随仓库提供的 runs/gpu-artifacts。
 
 ## 目录结构
 
 ```
 src/
-  data/        采集→过滤→蒸馏→grounding→去污染→切分（7 件套管线）
+  data/        采集→过滤→蒸馏→grounding→切分→去污染
   reward/      reward_v1（三重门控+分层 F1+action penalty）、三元组匹配、相似度
   training/    sft_train / grpo_train / grpo_train_mt / multiturn_loop（SR 状态机移植）/ grpo_multiturn（双 mask TRL 子类）
   retrieval/   BM25 索引 + 检索服务（训练态进程内 / 部署态 FastAPI 双形态）
@@ -175,7 +200,7 @@ docs/
 runs/
   run-log.md            每 run 一条的实验台账
   issues-log.md         全部 13 条事故一手记录
-tests/                  182 项纯 CPU 单测（含 lupa C-Lua 5.1 Lua 实测与 serving 全链路离线单测）+ 2 份 torch 多轮单测文件（19 个测试函数）
+tests/                  189 项纯 CPU 单测（含 lupa C-Lua 5.1 Lua 实测与 serving 全链路离线单测）+ 2 份 torch 多轮单测文件（19 个测试函数）
 ```
 
 ## 局限与诚实声明
@@ -196,4 +221,4 @@ tests/                  182 项纯 CPU 单测（含 lupa C-Lua 5.1 Lua 实测与
 | 指标别名过度折叠 | [src/reward/triple_match.py](src/reward/triple_match.py) | `METRIC_ALIASES` 将 `{"rouge", "rouge1", "rouge2", "rougel", "rougescore"}` 合并为同组，导致不同评测指标被折叠为满分（`metric_similarity("ROUGE-1", "ROUGE-L") == 1.0`）。 |
 | 多轮策略激励与更新口径 | [src/training/grpo_multiturn.py](src/training/grpo_multiturn.py) | `penalty_no_search=0.8` 在摘要级 BM25 信息增量近零（`benchmarks` `0.825` vs `0.823`）的前提下强制收敛到 100% 必检（`mean_searches=1.00`）；同时 `_generate_and_score_completions` 未传递 `old_per_token_logps`，`_compute_loss` 回退为 `per_token_logps.detach()`，实际为 `mu=1` 单步 on-policy REINFORCE + KL，而非带裁剪的多 epoch PPO/GRPO（详见 [docs/trl-native-parity.md](docs/trl-native-parity.md)）。 |
 
-**Sprint 0 冻结决策（`0 CU`）**：追溯修改评测器与 reward 规则会直接破坏已有六方对照基线的同口径可比性，而继续在 `73.9%` 空目标分布上追加算力重训收益极低。因此本仓库以 **Sprint 0 冻结**收口（零新增 GPU 算力投入，保留可复现的 `182` 项纯 CPU 单测与完成 Redis Lua / CI 加固的 `src/serving/` 在线服务层）；上述五项审计发现作为第一性问题输入，直接驱动下一代非退化合取验证器（non-degenerate conjunctive verifier）与前缀单调 RLVR 训练脚手架（`prefix-rlvr-harness`）的设计。
+**Sprint 0 冻结决策（`0 CU`）**：追溯修改评测器与 reward 规则会直接破坏已有六方对照基线的同口径可比性，而继续在 `73.9%` 空目标分布上追加算力重训收益极低。因此本仓库以 **Sprint 0 冻结**收口（零新增 GPU 算力投入，保留可复现的 `189` 项纯 CPU 单测与完成 Redis Lua / CI 加固的 `src/serving/` 在线服务层）；上述五项审计发现作为第一性问题输入，直接驱动下一代非退化合取验证器（non-degenerate conjunctive verifier）与前缀单调 RLVR 训练脚手架（`prefix-rlvr-harness`）的设计。

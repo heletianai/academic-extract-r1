@@ -93,6 +93,8 @@ def main() -> None:
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
     print(json.dumps({k: v for k, v in report.items() if k != "hits"}, indent=2))
 
+    if not report["pass_2pct_gate"]:
+        raise SystemExit(2)
     if args.apply and hits:
         bad_ids = {h["train_id"] for h in hits}
         kept = [r for r in train_rows if str(r.get("id")) not in bad_ids]

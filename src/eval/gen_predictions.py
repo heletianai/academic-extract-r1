@@ -98,7 +98,8 @@ async def amain(args) -> None:
             if line.strip():
                 rows.append(json.loads(line))
 
-    out_path = Path(args.out or ROOT / "runs" / f"pred-{args.mode}.jsonl")
+    from src.eval.prediction_path import prediction_path
+    out_path = prediction_path(args)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     done_ids: set[str] = set()
     if out_path.exists():

@@ -109,3 +109,24 @@ class TestRedTeamFixes:
         r = evaluate(str(pred_p), str(gold_p))
         assert r["n"] == 1 and r["n_bad_gold"] == 2
         assert r["overall"]["mean"] == 1.0
+
+
+def test_unclosed_answer_cpu(tmp_path):
+    from types import SimpleNamespace as NS
+    from src.eval.gen_predictions_mt import extract_last_answer, run_predictions
+
+    raw = json.dumps(EX())
+    text = "<answer>" + raw + " put the answer between <answer> and </answer>."
+    rescued = extract_last_answer(text)
+    assert _extract_json(rescued) == EX()
+    st = NS(answered=False, final_answer="", searches=0, turns=1, invalid_actions=1, queries=[])
+    fake = NS(run_batch=lambda *_: NS(completion_texts=[text], stats=[st]))
+    row = {"id": 1, "messages": [{"role": r, "content": "x"} for r in ("system", "user")]}
+    pred, gold = tmp_path / "p", tmp_path / "g"
+    run_predictions(fake, [row], pred, "mt_sft", "mock", 1)
+    p = json.loads(pred.read_text())
+    assert p["raw_text"] == "" and p["answered"] is False
+    gold.write_text(json.dumps({"id": 1, "extraction": EX()}))
+    for flag, valid in [(False, 0), ("false", 0), (True, 1)]:
+        pred.write_text(json.dumps(dict(p, raw_text=rescued, answered=flag)))
+        assert evaluate(pred, gold)["valid_json_rate"] == valid

@@ -41,6 +41,12 @@ GOOD_OBJ = {
 GOOD_JSON = json.dumps(GOOD_OBJ)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_offline_serving_env(monkeypatch):
+    """Keep offline serving tests isolated from CI REDIS_URL."""
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
+
 @pytest.mark.asyncio
 async def test_first_pass_valid_and_cache_hit():
     backend = MockFaultBackend([GOOD_JSON])

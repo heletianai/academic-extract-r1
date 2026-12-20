@@ -68,6 +68,8 @@ def load_jsonl(path: str | Path) -> dict[str, dict]:
         for line in f:
             if line.strip():
                 r = json.loads(line)
+                if str(r["id"]) in out:
+                    raise ValueError("duplicate id")
                 out[str(r["id"])] = r
     return out
 
@@ -94,7 +96,8 @@ def evaluate(pred_path: str, gold_path: str) -> dict:
             n_bad_gold += 1
             continue  # gold 数据问题不算被测系统头上，单列计数显式报告
         p = preds.get(pid)
-        if p is None:
+        mt = p is not None and p.get("mode") in ("mt_sft", "mt_grpo")
+        if p is None or p.get("answered", not mt) is not True:
             n_invalid += 1
             per_paper.append({k: 0.0 for k in REPORT_FIELDS} | {"id": pid, "valid": 0.0})
             continue
