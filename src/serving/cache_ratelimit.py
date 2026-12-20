@@ -224,4 +224,4 @@ def build_store(redis_url: str | None = None) -> InMemoryStore | RedisStore:
     if not url:
         return InMemoryStore()
     import redis.asyncio as aioredis
-    return RedisStore(aioredis.from_url(url, decode_responses=True))
+    return RedisStore(aioredis.from_url(url, decode_responses=True, socket_connect_timeout=2.0, socket_timeout=2.0))

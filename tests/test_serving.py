@@ -435,11 +435,29 @@ async def test_openai_compat_backend_and_regression_gate():
     await be.aclose()
 
     report = await run_regression_gate()
+    assert report["harness_mode"] == "offline_synthetic_fault_contract"
     assert report["passed"] is True
     assert all(report["gates"].values())
     assert report["samples"] >= 20
     assert report["overall_f1"] >= 0.90
     assert report["avg_post_reward"] > report["avg_first_reward"]
+
+
+@pytest.mark.asyncio
+async def test_health_ping_timeout_returns_503():
+    class _HangingStore(InMemoryStore):
+        mode = "redis"
+
+        async def ping(self) -> bool:
+            await asyncio.sleep(5.0)
+            return True
+
+    api = create_app(backend=MockFaultBackend([GOOD_JSON]), store=_HangingStore(), model_id="timeout-probe-model")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+        r = await asyncio.wait_for(client.get("/health"), timeout=2.5)
+    assert r.status_code == 503
+    body = r.json()
+    assert body["status"] == "degraded" and body["redis_ok"] is False and body["model_id"] == "timeout-probe-model"
 
 
 @pytest.mark.asyncio

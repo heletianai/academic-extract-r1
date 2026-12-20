@@ -78,7 +78,21 @@ def _imperfect_valid_variant(gold: dict[str, Any], row_idx: int) -> dict[str, An
     return cand
 
 
-def _make_fault_case(row: dict[str, Any], idx: int) -> tuple[str, list[str], str, bool]:
+def _require_prompt(
+    reply: str,
+    required: tuple[str, ...],
+    forbidden: tuple[str, ...] = (),
+):
+    """Prompt-aware round-2 mock: only returns repaired output if repair/tool prompt contains expected diagnostics."""
+    def _fn(messages: list[dict[str, str]]) -> str:
+        last = messages[-1]["content"] if messages else ""
+        if all(tok in last for tok in required) and not any(bad in last for bad in forbidden):
+            return reply
+        return "{}"
+    return _fn
+
+
+def _make_fault_case(row: dict[str, Any], idx: int) -> tuple[str, list[Any], str, bool]:
     """Return (fault_kind, mock_responses, mode, expect_repair)."""
     kind = _FAULT_CYCLE[idx % len(_FAULT_CYCLE)]
     gold = row["gold"]
@@ -90,23 +104,66 @@ def _make_fault_case(row: dict[str, Any], idx: int) -> tuple[str, list[str], str
     if kind == "fenced":
         return kind, [f"```json\n{repaired_json}\n```"], "single", False
     if kind == "broken_json":
-        return kind, [repaired_json[: max(12, len(repaired_json) // 2)] + ", ", repaired_json], "single", True
+        return (
+            kind,
+            [
+                repaired_json[:-1] + ", }",
+                _require_prompt(repaired_json, ("Fix schema errors", "json_decode_error")),
+            ],
+            "single",
+            True,
+        )
     if kind == "dup_keys":
         dup = valid_json.replace('"task_type":', '"task_type": "other", "task_type":', 1)
-        return kind, [dup, repaired_json], "single", True
+        return (
+            kind,
+            [dup, _require_prompt(repaired_json, ("Fix schema errors", "duplicate_top_level_keys"))],
+            "single",
+            True,
+        )
     if kind == "invalid_enum":
         bad_enum = json.dumps({**gold, "task_type": "unsupported_task"}, ensure_ascii=False)
-        return kind, [bad_enum, repaired_json], "single", True
+        return (
+            kind,
+            [bad_enum, _require_prompt(repaired_json, ("Fix schema errors", "task_type", "literal_error"))],
+            "single",
+            True,
+        )
     if kind == "missing_field":
         incomplete = {k: v for k, v in gold.items() if k != "limitation_mentioned"}
-        return kind, [json.dumps(incomplete, ensure_ascii=False), repaired_json], "single", True
+        return (
+            kind,
+            [
+                json.dumps(incomplete, ensure_ascii=False),
+                _require_prompt(repaired_json, ("Fix schema errors", "limitation_mentioned", "missing")),
+            ],
+            "single",
+            True,
+        )
     if kind == "unclosed_tag":
-        return kind, [f"<answer>{valid_json}", repaired_json], "single", True
+        return (
+            kind,
+            [f"<answer>{valid_json}", _require_prompt(repaired_json, ("Fix schema errors", "unclosed_answer_tag"))],
+            "single",
+            True,
+        )
     if kind == "unclosed_brace_tag":
         return kind, [f"Draft {{partial note\n<answer>{repaired_json}</answer>"], "single", False
-    # multiturn_search: unclosed '{' before <search>, then <information> -> <answer>
+    # multiturn_search: unclosed '{' before <search>, then verify <information> (without self-title leak) -> <answer>
     query = " ".join((gold.get("method_keywords") or [row["title"]])[:2])
-    return kind, [f"Thinking {{unclosed <search>{query}</search>", f"<answer>{repaired_json}</answer>"], "multiturn", False
+    return (
+        kind,
+        [
+            f"Thinking {{unclosed <search>{query}</search>",
+            _require_prompt(
+                f"<answer>{repaired_json}</answer>",
+                ("<information>", "</information>"),
+                forbidden=(row["title"],),
+            ),
+        ],
+        "multiturn",
+        False,
+    )
 
 
 async def run_regression_gate(dataset_path: str | Path | None = None) -> dict[str, Any]:
@@ -216,6 +273,8 @@ async def run_regression_gate(dataset_path: str | Path | None = None) -> dict[st
         ),
     }
     return {
+        "harness_mode": "offline_synthetic_fault_contract",
+        "note": "Offline deterministic fault-injection & HTTP/SSE contract gate (not live-LLM holdout eval)",
         "passed": all(gates.values()),
         "samples": n,
         "fault_counts": by_fault,
@@ -230,7 +289,7 @@ async def run_regression_gate(dataset_path: str | Path | None = None) -> dict[st
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Run online serving holdout regression gate.")
+    ap = argparse.ArgumentParser(description="Run offline synthetic fault-injection & HTTP/SSE contract regression gate.")
     ap.add_argument("--dataset", default=str(_DEFAULT_DATASET), help="Path to JSONL holdout dataset.")
     args = ap.parse_args()
     rep = asyncio.run(run_regression_gate(args.dataset))

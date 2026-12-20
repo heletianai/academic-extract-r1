@@ -169,7 +169,8 @@ def create_app(
 
         if not req.bypass_cache:
             tok = uuid.uuid4().hex
-            for _ in range(200):
+            poll_iters = max(200, int(step_timeout_s * 1.5 / 0.02))
+            for _ in range(poll_iters):
                 if c := await get_valid_cached():
                     return await hit(c)
                 if await active_store.acquire_lock(ckey, tok, 30):
@@ -322,7 +323,7 @@ def create_app(
     @api.get("/health")
     async def health():
         try:
-            redis_ok = bool(await active_store.ping())
+            redis_ok = bool(await asyncio.wait_for(active_store.ping(), timeout=1.5))
         except Exception:
             redis_ok = False
         payload = {

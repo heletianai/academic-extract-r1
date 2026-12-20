@@ -99,12 +99,12 @@ Phase 0 数据线事故（#001–#007，含 arXiv OAI 时间字段不可靠、�
 
 ## 在线生产服务层与回归门禁（`src/serving/`）
 
-同一套三态 Pydantic 校验器（`src/schema_model.py`）与重复键/JSON 提取器（`src/reward/reward_v1.py`）直接下沉到在线生产服务层（`src/serving/` 共 1,191 代码行 / 1,331 总行，无 GPU 依赖即可本地全测，生产态直连 `vLLM` / OpenAI 兼容端点）：
+同一套三态 Pydantic 校验器（`src/schema_model.py`）与重复键/JSON 提取器（`src/reward/reward_v1.py`）直接下沉到在线生产服务层（`src/serving/` 共 1,249 代码行 / 1,391 总行，无 GPU 依赖即可本地全测，生产态直连 `vLLM` / OpenAI 兼容端点）：
 
 - **Schema Repair Loop（`src/serving/repair_loop.py`）**：与训练侧单一真相源复用 `STUDENT_SYSTEM` 及 `MT_PROTOCOL_SUFFIX`（防 prompt 漂移重演 #012）；向 OpenAI 兼容端点显式透传 `max_tokens`（仅 `single` 模式附带 `response_format={"type":"json_object"}`）；`multiturn` 为真正有界的 `<search>` -> `<information>` -> `<answer>` 多轮循环（仅在模型输出 `<search>` 时触发 BM25 `exclude_id` 检索，支持 `max_turns` 收敛）；协议标签扫描跳过未闭合 `{` 防止吞没后续标签；支持每步 `asyncio.wait_for` 超时与 `cancel_event` 实时取消、顶层重复键拦截、字段路径精准修复、最多 1 次 `fallback_backend` 兜底、`DEGRADED` 显式降级以及 `trace` 凭据脱敏。
 - **幂等缓存与原子限流（`src/serving/cache_ratelimit.py`）**：内容哈希键 `r1:extract:v2:{sha256(model_id, mode, title, abstract, paper_id, max_repairs, allow_fallback, retrieval_index_version, max_turns)}`（按检索索引版本隔离缓存，仅缓存 `VALID` / `SOFT_VIOLATION`，绝不缓存 `DEGRADED`）；内嵌 4 条 Redis Lua 脚本（`TOKEN_BUCKET_LUA`、`RELEASE_LOCK_LUA`、`RENEW_LOCK_LUA`、`SET_CACHE_IF_OWNER_LUA`），并由 `tests/test_redis_lua.py` 经 `fakeredis[lua]`（`lupa` C-Lua 5.1）及 CI `redis:7-alpine` 实测；未配置 `REDIS_URL` 时降级至有界 LRU + 有界 `_locks` 的 `InMemoryStore`。
 - **FastAPI + SSE 与可观测性（`src/serving/app.py`）**：内置 `lifespan` 退出清理（安全关闭 backend/fallback/store 客户端）；限流键默认绑定对端 IP（不盲信任意 `x-client-id` 防绕过，支持显式配置可信 API Key 隔离桶）；`asyncio.Semaphore(max_concurrency=8)` 并发保护；提供 `POST /v1/extract`、`POST /v1/extract/stream`（断连自动取消上游任务并释放信号量）、`GET /health`（返回运行时真实 `model_id` 与主动 Redis 探测，异常返回 HTTP `503` degraded）及 `GET /metrics`（`cache_hits` 与 `compute_requests` 分离，0ms 缓存命中不污染延迟分位与 `first_pass_valid_rate`）。
-- **上线回归门禁与简洁度门禁（`src/serving/regression_eval.py` / `scripts/check_simplicity.py`）**：默认加载版本化样本集 `tests/fixtures/holdout_regression_sample.jsonl`（24 条多样化摘要 + gold schema，支持 `--dataset` 覆盖），对畸形 JSON、重复键、非法枚举、缺字段、未闭合标签、未闭合 `{` 混排标签、多轮 `<search>` 恢复与超时降级做故障注入，复用 `reward_v1.compute_reward` 与 `field_scores.score_fields` 强制校验 5 项发版闸门；`scripts/check_simplicity.py` 基于 Python AST 校验 LOC、嵌套深度与禁用依赖边界（禁止引入 `mcp` / `opentelemetry`）。
+- **离线故障注入契约门禁与简洁度门禁（`src/serving/regression_eval.py` / `scripts/check_simplicity.py`）**：默认加载版本化样本集 `tests/fixtures/holdout_regression_sample.jsonl`（24 条多样化摘要 + gold schema，支持 `--dataset` 覆盖），以 `offline_synthetic_fault_contract` 模式对畸形 JSON、重复键、非法枚举、缺字段、未闭合标签、未闭合 `{` 混排标签、多轮 `<search>` 恢复与超时降级做确定性故障注入，并在二轮修复桩中**强校验修复 Prompt 必须包含精确诊断标签与无自身泄漏的 `<information>`**（区别于需 GPU/vLLM 的真模型 holdout F1 `0.9044 / 0.8932`）；复用 `reward_v1.compute_reward` 与 `field_scores.score_fields` 强制校验 5 项发版闸门；`scripts/check_simplicity.py` 基于 Python AST 校验 LOC、嵌套深度与禁用依赖边界（禁止引入 `mcp` / `opentelemetry`）。
 
 ```bash
 # 1. 纯 CPU 单元测试（含 lupa C-Lua 5.1 实测）、简洁度门禁与回归门禁（零 GPU / 零 Redis 依赖）
@@ -130,9 +130,9 @@ curl -N http://127.0.0.1:8080/v1/extract/stream \
 
 ```bash
 pip install -r requirements-dev.txt     # 本地开发、在线服务与测试（纯 CPU）
-pytest -q --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py  # 181 项纯 CPU 单测（含 lupa C-Lua 5.1 Redis Lua 实测）；另含 2 份依赖 torch 的多轮单测文件（共 19 个测试函数，需 GPU/torch 环境运行）
+pytest -q --ignore=tests/test_gen_predictions_mt.py --ignore=tests/test_multiturn_loop.py  # 182 项纯 CPU 单测（含 lupa C-Lua 5.1 Redis Lua 实测）；另含 2 份依赖 torch 的多轮单测文件（共 19 个测试函数，需 GPU/torch 环境运行）
 python scripts/check_simplicity.py      # AST 简洁度与依赖解耦门禁
-python -m src.serving.regression_eval   # 在线服务 24 样本故障注入与 5 项上线回归门禁
+python -m src.serving.regression_eval   # 在线服务 24 样本离线故障注入与 HTTP/SSE 契约回归门禁（offline_synthetic_fault_contract）
 
 # 数据管线（无 GPU，需 DEEPSEEK_API_KEY 环境变量）
 python -m src.data.harvest_arxiv        # arXiv 采集
